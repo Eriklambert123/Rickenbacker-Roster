@@ -773,6 +773,78 @@ def log_audit_event(conn_or_cur, action_type, target_date_val, details_str, admi
     else:
         conn_or_cur.execute(sql, (ts_str, actor, action_type, td_str, details_str))
 
+
+def watch_overlaps_leave(watch_period_str, start_time, end_time, total_hours):
+    """Returns True if an ARO watch period overlaps with a leave entry."""
+    try:
+        hrs_val = float(total_hours)
+    except Exception:
+        hrs_val = 24.0
+    if hrs_val >= 24.0:
+        return True
+    try:
+        l_s = time_to_shift_hr(start_time)
+        l_e = time_to_shift_hr(end_time)
+        if l_e <= l_s:
+            l_e = min(24.0, l_s + hrs_val) if hrs_val > 0 else 24.0
+        if "-" in str(watch_period_str):
+            wp_s_str, wp_e_str = str(watch_period_str).split("-", 1)
+            w_s = time_to_shift_hr(wp_s_str)
+            w_e = time_to_shift_hr(wp_e_str)
+            if w_e <= w_s:
+                w_e = 24.0
+            return max(l_s, w_s) < min(l_e, w_e)
+    except Exception:
+        pass
+    return True
+
+
+def unlock_seats_for_leave(cur, date_str_val, person_name, start_time="0700", end_time="0700", total_hours=24.0):
+    """
+    Automatically unlocks any Manual_Overrides seat locks (defaulting them back to Auto)
+    and clears any overlapping ARO_Watch assignments for `person_name` on `date_str_val`
+    when leave is logged or updated. Returns (unlocked_seats_list, cleared_watches_list).
+    """
+    clean_p = clean_display_name(person_name)
+    if not clean_p or clean_p == "VACANT":
+        return [], []
+
+    unlocked_seats = []
+    cur.execute(
+        "SELECT id, Name, Seat FROM Manual_Overrides WHERE Target_Date = %s",
+        (date_str_val,)
+    )
+    for ov_id, ov_name, ov_seat in cur.fetchall():
+        if clean_display_name(ov_name) == clean_p:
+            cur.execute("DELETE FROM Manual_Overrides WHERE id = %s", (ov_id,))
+            seat_lbl = "Admin Crew Addition" if str(ov_seat).startswith("ADMIN_CREW") else str(ov_seat)
+            unlocked_seats.append(seat_lbl)
+
+    cleared_watches = []
+    cur.execute(
+        "SELECT id, Watch_Period, Name FROM ARO_Watch WHERE Target_Date = %s",
+        (date_str_val,)
+    )
+    for w_id, w_period, w_name in cur.fetchall():
+        if clean_display_name(w_name) == clean_p and watch_overlaps_leave(w_period, start_time, end_time, total_hours):
+            cur.execute("DELETE FROM ARO_Watch WHERE id = %s", (w_id,))
+            cleared_watches.append(str(w_period))
+
+    if unlocked_seats or cleared_watches:
+        parts = []
+        if unlocked_seats:
+            parts.append(f"Unlocked seat(s): {', '.join(unlocked_seats)}")
+        if cleared_watches:
+            parts.append(f"Cleared ARO watch(es): {', '.join(cleared_watches)}")
+        log_audit_event(
+            cur,
+            "Auto-Unlocked on Leave",
+            date_str_val,
+            f"Leave entered for {clean_p} — " + " | ".join(parts)
+        )
+
+    return unlocked_seats, cleared_watches
+
 # Evaluate Apparatus Status
 app_status_dict = dict(zip(app_df['rig_name'], app_df['status']))
 oos_list = [k for k, v in app_status_dict.items() if v != "In Service"]
@@ -1217,7 +1289,7 @@ def build_roster_assignment(am_c, pm_c, am_ov_local, pm_ov_local, stats_local, p
                     break
 
     # 1b. AM Cross-Staff / Secondary Overrides (Tanker, Crash Trucks, Temp Rigs)
-    #     Locks the seat on the cross-staffed rig while allowing the member to still staff R-221/E-221 if needed
+    #     Locks the seat on the cross-staffed rig only if the member is actually on duty in AM (prevents on-leave members from appearing)
     for seat_name, locked_name in am_ov_local.items():
         if seat_name not in all_seats_list or not is_cross_staff_seat(seat_name):
             continue
@@ -1226,8 +1298,6 @@ def build_roster_assignment(am_c, pm_c, am_ov_local, pm_ov_local, stats_local, p
             am_r[rig][pos] = "VACANT"
         elif locked_name in am_all_lookup:
             am_r[rig][pos] = am_all_lookup[locked_name]
-        else:
-            am_r[rig][pos] = locked_name
 
     # 2. AM Officers (honoring Seat Restrictions / Grounding)
     for rig, pos in officer_seats:
@@ -1313,6 +1383,7 @@ def build_roster_assignment(am_c, pm_c, am_ov_local, pm_ov_local, stats_local, p
                     break
 
     # PM Cross-Staff Overrides (Tanker, Crash Trucks, Temp Rigs)
+    #     Locks the seat on the cross-staffed rig only if the member is actually on duty in PM
     for seat_name, locked_name in pm_ov_local.items():
         if seat_name not in all_seats_list or not is_cross_staff_seat(seat_name):
             continue
@@ -1321,8 +1392,6 @@ def build_roster_assignment(am_c, pm_c, am_ov_local, pm_ov_local, stats_local, p
             pm_r[rig][pos] = "VACANT"
         elif locked_name in pm_all_lookup:
             pm_r[rig][pos] = pm_all_lookup[locked_name]
-        else:
-            pm_r[rig][pos] = locked_name
 
     # Carry over AM primary seats to PM where person continues working PM
     for rig, seats in am_r.items():
@@ -1521,9 +1590,82 @@ while len(am_crew) < 9 and len(admin_am) > 0:
 while len(pm_crew) < 9 and len(admin_pm) > 0:
     pm_crew.append(admin_pm.pop(0))
 
+# Auto-unlock any stale seat locks or overlapping ARO watches for personnel who are on leave on target_date
+any_leave_names_today = leaves_am.union(leaves_pm)
+if any_leave_names_today:
+    stale_ov_present = (
+        not overrides_df.empty
+        and overrides_df['name'].apply(clean_display_name).isin(any_leave_names_today).any()
+    )
+    stale_watch_present = False
+    if not aro_watch_df.empty and not leave_df.empty:
+        for _, w_row in aro_watch_df.iterrows():
+            w_clean = clean_display_name(w_row['name'])
+            p_l_rows = leave_df[leave_df['name'].apply(clean_display_name) == w_clean]
+            for _, l_row in p_l_rows.iterrows():
+                if watch_overlaps_leave(w_row['watch_period'], l_row['start_time'], l_row['end_time'], l_row['total_hours']):
+                    stale_watch_present = True
+                    break
+            if stale_watch_present:
+                break
+
+    if stale_ov_present or stale_watch_present:
+        conn_lc = get_db_connection()
+        try:
+            with conn_lc.cursor() as c_lc:
+                for _, l_row in leave_df.iterrows():
+                    unlock_seats_for_leave(
+                        c_lc,
+                        target_date_str,
+                        l_row['name'],
+                        l_row['start_time'],
+                        l_row['end_time'],
+                        l_row['total_hours']
+                    )
+            conn_lc.commit()
+        finally:
+            conn_lc.close()
+
+        # Refresh in-memory overrides & watches so today's roster immediately defaults unlocked seats to Auto
+        if not overrides_df.empty:
+            overrides_df = overrides_df[~overrides_df['name'].apply(clean_display_name).isin(any_leave_names_today)].copy()
+        if not all_overrides_df.empty:
+            drop_mask = (
+                (all_overrides_df['target_date'] == target_date_str)
+                & (all_overrides_df['name'].apply(clean_display_name).isin(any_leave_names_today))
+            )
+            all_overrides_df = all_overrides_df[~drop_mask].copy()
+        if not aro_watch_df.empty and not leave_df.empty:
+            keep_watch_ids = []
+            for _, w_row in aro_watch_df.iterrows():
+                w_clean = clean_display_name(w_row['name'])
+                p_l_rows = leave_df[leave_df['name'].apply(clean_display_name) == w_clean]
+                if not any(watch_overlaps_leave(w_row['watch_period'], lr['start_time'], lr['end_time'], lr['total_hours']) for _, lr in p_l_rows.iterrows()):
+                    keep_watch_ids.append(w_row['id'])
+            aro_watch_df = aro_watch_df[aro_watch_df['id'].isin(keep_watch_ids)].copy()
+            db_watches = dict(zip(aro_watch_df['watch_period'], aro_watch_df['name'])) if not aro_watch_df.empty else {}
+        seat_to_override_am, seat_to_override_pm = build_override_maps(overrides_df)
+
+# Defensive filter: ensure no lock ever applies to someone who is on leave or traded off for that period
+seat_to_override_am = {
+    s: n for s, n in seat_to_override_am.items()
+    if n == "VACANT" or (clean_display_name(n) not in leaves_am and clean_display_name(n) not in trades_am_off)
+}
+seat_to_override_pm = {
+    s: n for s, n in seat_to_override_pm.items()
+    if n == "VACANT" or (clean_display_name(n) not in leaves_pm and clean_display_name(n) not in trades_pm_off)
+}
+
 # Also include any Admin personnel (e.g., Garver, McNamara) who were manually locked into a seat or manually added to today's crew even when manning >= 9
-forced_am_names = {clean_display_name(v) for v in seat_to_override_am.values() if v and v != "VACANT"}
-forced_pm_names = {clean_display_name(v) for v in seat_to_override_pm.values() if v and v != "VACANT"}
+# Strictly exclude anyone who is on leave or traded off during that block!
+forced_am_names = {
+    clean_display_name(v) for v in seat_to_override_am.values()
+    if v and v != "VACANT" and clean_display_name(v) not in leaves_am and clean_display_name(v) not in trades_am_off
+}
+forced_pm_names = {
+    clean_display_name(v) for v in seat_to_override_pm.values()
+    if v and v != "VACANT" and clean_display_name(v) not in leaves_pm and clean_display_name(v) not in trades_pm_off
+}
 
 existing_am_clean = {clean_display_name(p["Name"]) for p in am_crew}
 for f_name in forced_am_names:
@@ -1542,7 +1684,9 @@ pm_crew.sort(key=lambda x: x["Seniority"])
 
 truck_eligible_admins = {
     n for n, meta in personnel_info.items()
-    if meta.get("Schedule") == "Admin" and meta.get("Staffs_Trucks", True)
+    if meta.get("Schedule") == "Admin"
+    and meta.get("Staffs_Trucks", True)
+    and not (n in leaves_am and n in leaves_pm)
 }
 all_on_duty = set([p["Name"] for p in am_crew] + [p["Name"] for p in pm_crew])
 on_duty_dropdown_list = sorted(
@@ -1727,8 +1871,30 @@ def simulate_single_date_roster(sim_dt, running_stats):
     while len(s_pm_c) < 9 and len(s_admin_pm) > 0:
         s_pm_c.append(s_admin_pm.pop(0))
 
-    s_forced_am = {clean_display_name(v) for v in sim_ov_am.values() if v and v != "VACANT"}
-    s_forced_pm = {clean_display_name(v) for v in sim_ov_pm.values() if v and v != "VACANT"}
+    sim_ov_am = {
+        s: n for s, n in sim_ov_am.items()
+        if n == "VACANT" or (clean_display_name(n) not in s_l_am and clean_display_name(n) not in s_t_am_off)
+    }
+    sim_ov_pm = {
+        s: n for s, n in sim_ov_pm.items()
+        if n == "VACANT" or (clean_display_name(n) not in s_l_pm and clean_display_name(n) not in s_t_pm_off)
+    }
+    if not l_df.empty and sim_w_dict:
+        sim_w_dict = {
+            wp: wn for wp, wn in sim_w_dict.items()
+            if not any(
+                watch_overlaps_leave(wp, lr['start_time'], lr['end_time'], lr['total_hours'])
+                for _, lr in l_df[l_df['name'].apply(clean_display_name) == clean_display_name(wn)].iterrows()
+            )
+        }
+    s_forced_am = {
+        clean_display_name(v) for v in sim_ov_am.values()
+        if v and v != "VACANT" and clean_display_name(v) not in s_l_am and clean_display_name(v) not in s_t_am_off
+    }
+    s_forced_pm = {
+        clean_display_name(v) for v in sim_ov_pm.values()
+        if v and v != "VACANT" and clean_display_name(v) not in s_l_pm and clean_display_name(v) not in s_t_pm_off
+    }
 
     s_ex_am_clean = {clean_display_name(p["Name"]) for p in s_am_c}
     for f_name in s_forced_am:
@@ -3411,6 +3577,7 @@ elif selected_page == "📅 Leave Calendar":
                                 cl_start, cl_end, cl_hours = "0700", "0700", 24.0
                             else:
                                 cl_hours = calc_hours(cl_start, cl_end)
+                            unlocked_all = []
                             conn = get_db_connection()
                             try:
                                 c = conn.cursor()
@@ -3419,12 +3586,16 @@ elif selected_page == "📅 Leave Calendar":
                                     "INSERT INTO Leave_Ledger (Target_Date, Name, Leave_Type, Start_Time, End_Time, Total_Hours) VALUES (%s, %s, %s, %s, %s, %s)",
                                     inserts
                                 )
+                                for d in dates_to_log:
+                                    u_seats, _ = unlock_seats_for_leave(c, d, cl_name, cl_start, cl_end, cl_hours)
+                                    unlocked_all.extend(u_seats)
                                 date_span_str = f"{dates_to_log[0]} to {dates_to_log[-1]}" if len(dates_to_log) > 1 else dates_to_log[0]
                                 log_audit_event(c, "Leave Logged", date_span_str, f"Logged {cl_type} for {cl_name} via Calendar: {len(dates_to_log)} shift(s) ({cl_start}-{cl_end}, {cl_hours}h/shift)")
                                 conn.commit()
                             finally:
                                 conn.close()
-                            st.success(f"Logged {len(dates_to_log)} shift(s) of leave for {cl_name}.")
+                            unlock_msg = f" Auto-unlocked seat(s) to Auto: {', '.join(unlocked_all)}." if unlocked_all else ""
+                            st.success(f"Logged {len(dates_to_log)} shift(s) of leave for {cl_name}.{unlock_msg}")
                             time.sleep(0.8)
                             st.rerun()
 
@@ -3604,6 +3775,7 @@ elif selected_page == "📅 Leave Calendar":
                                                         "UPDATE Leave_Ledger SET Target_Date=%s, Name=%s, Leave_Type=%s, Start_Time=%s, End_Time=%s, Total_Hours=%s WHERE id=%s",
                                                         (new_d_str, ed_l_name, ed_l_type, new_s, new_e, new_h, l['id'])
                                                     )
+                                                    unlock_seats_for_leave(c, new_d_str, ed_l_name, new_s, new_e, new_h)
                                                     log_audit_event(c, "Leave Edited", new_d_str, f"Edited leave for {ed_l_name}: {ed_l_type} ({new_s}-{new_e}, {new_h}h)")
                                                     conn.commit()
                                                 finally:
@@ -3956,6 +4128,7 @@ elif selected_page == "✍️ Data Entry" and is_admin:
                         else:
                             l_hours = calc_hours(l_start, l_end)
 
+                        unlocked_all = []
                         conn = get_db_connection()
                         try:
                             c = conn.cursor()
@@ -3964,12 +4137,16 @@ elif selected_page == "✍️ Data Entry" and is_admin:
                                 "INSERT INTO Leave_Ledger (Target_Date, Name, Leave_Type, Start_Time, End_Time, Total_Hours) VALUES (%s, %s, %s, %s, %s, %s)",
                                 inserts
                             )
+                            for d in dates_to_log:
+                                u_seats, _ = unlock_seats_for_leave(c, d, l_name, l_start, l_end, l_hours)
+                                unlocked_all.extend(u_seats)
                             date_span_str = f"{dates_to_log[0]} to {dates_to_log[-1]}" if len(dates_to_log) > 1 else dates_to_log[0]
                             log_audit_event(c, "Leave Logged", date_span_str, f"Logged {l_type} for {l_name}: {len(dates_to_log)} shift(s) ({l_start}-{l_end}, {l_hours}h/shift)")
                             conn.commit()
                         finally:
                             conn.close()
-                        st.success(f"Logged {len(dates_to_log)} shift(s) of leave for {l_name}.")
+                        unlock_msg = f" Auto-unlocked seat(s) to Auto: {', '.join(unlocked_all)}." if unlocked_all else ""
+                        st.success(f"Logged {len(dates_to_log)} shift(s) of leave for {l_name}.{unlock_msg}")
                         time.sleep(1)
                         st.rerun()
 
