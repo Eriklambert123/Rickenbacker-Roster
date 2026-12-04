@@ -381,7 +381,7 @@ def recalculate_ff_seniority():
 
 
 @st.cache_resource
-def init_db(_schema_v=11):
+def init_db(_schema_v=12):
     conn = get_db_connection()
     try:
         with conn.cursor() as c:
@@ -409,7 +409,8 @@ def init_db(_schema_v=11):
                 Admin_24h_Day TEXT DEFAULT 'None',
                 Staffs_Trucks BOOLEAN DEFAULT TRUE,
                 Seat_Restriction TEXT DEFAULT 'None',
-                Restriction_Note TEXT DEFAULT ''
+                Restriction_Note TEXT DEFAULT '',
+                Start_Date TEXT DEFAULT ''
             )""")
             c.execute("""CREATE TABLE IF NOT EXISTS Leave_Ledger (
                 id SERIAL PRIMARY KEY, Target_Date TEXT, Name TEXT, Leave_Type TEXT,
@@ -475,6 +476,19 @@ def init_db(_schema_v=11):
                 Active BOOLEAN DEFAULT TRUE,
                 Created_By TEXT
             )""")
+            c.execute("""CREATE TABLE IF NOT EXISTS Shift_Transfers (
+                id SERIAL PRIMARY KEY,
+                Name TEXT NOT NULL,
+                Old_Shift TEXT,
+                New_Shift TEXT NOT NULL,
+                Old_Schedule TEXT,
+                New_Schedule TEXT NOT NULL,
+                Effective_Date TEXT NOT NULL,
+                Applied BOOLEAN DEFAULT FALSE,
+                Notes TEXT DEFAULT '',
+                Created_By TEXT DEFAULT '',
+                Created_At TEXT DEFAULT ''
+            )""")
 
             # Ensure backward-compatible schema migrations for existing Personnel tables
             c.execute("ALTER TABLE Personnel ADD COLUMN IF NOT EXISTS Officer_1 BOOLEAN DEFAULT FALSE")
@@ -499,6 +513,12 @@ def init_db(_schema_v=11):
             c.execute("UPDATE Personnel SET Seat_Restriction = 'None' WHERE Seat_Restriction IS NULL OR Seat_Restriction = ''")
             c.execute("ALTER TABLE Personnel ADD COLUMN IF NOT EXISTS Restriction_Note TEXT DEFAULT ''")
             c.execute("UPDATE Personnel SET Restriction_Note = '' WHERE Restriction_Note IS NULL")
+            c.execute("ALTER TABLE Personnel ADD COLUMN IF NOT EXISTS Start_Date TEXT DEFAULT ''")
+            c.execute("UPDATE Personnel SET Start_Date = '' WHERE Start_Date IS NULL")
+            try:
+                c.execute("ALTER TABLE public.Shift_Transfers ENABLE ROW LEVEL SECURITY")
+            except Exception:
+                pass
             c.execute("ALTER TABLE Manual_Overrides ADD COLUMN IF NOT EXISTS Period TEXT DEFAULT 'FULL'")
             c.execute("UPDATE Manual_Overrides SET Period = 'FULL' WHERE Period IS NULL")
 
@@ -708,6 +728,11 @@ try:
     else:
         all_personnel_df['restriction_note'] = all_personnel_df['restriction_note'].fillna('')
 
+    if 'start_date' not in all_personnel_df.columns:
+        all_personnel_df['start_date'] = ''
+    else:
+        all_personnel_df['start_date'] = all_personnel_df['start_date'].fillna('').astype(str).str.strip()
+
     all_leave_df = pd.read_sql("SELECT * FROM Leave_Ledger", conn)
     all_leave_df.columns = [c.lower() for c in all_leave_df.columns] if not all_leave_df.empty else ["id", "target_date", "name", "leave_type", "start_time", "end_time", "total_hours"]
 
@@ -757,6 +782,56 @@ try:
 
     recurring_reminders_df = pd.read_sql("SELECT * FROM Recurring_Reminders ORDER BY id ASC", conn)
     recurring_reminders_df.columns = [c.lower() for c in recurring_reminders_df.columns] if not recurring_reminders_df.empty else ["id", "title", "rule_type", "day_val", "weekday_val", "display_section", "assigned_to", "active", "created_by"]
+
+    shift_transfers_df = pd.read_sql("SELECT * FROM Shift_Transfers ORDER BY Effective_Date ASC, id ASC", conn)
+    shift_transfers_df.columns = [c.lower() for c in shift_transfers_df.columns] if not shift_transfers_df.empty else ["id", "name", "old_shift", "new_shift", "old_schedule", "new_schedule", "effective_date", "applied", "notes", "created_by", "created_at"]
+
+    # Auto-apply any scheduled shift transfers whose effective date has arrived (<= station_today_str)
+    if not shift_transfers_df.empty:
+        due_transfers = shift_transfers_df[
+            (shift_transfers_df['applied'] == False)
+            & (shift_transfers_df['effective_date'].astype(str) <= station_today_str)
+        ]
+        if not due_transfers.empty:
+            with conn.cursor() as c_tr:
+                for _, tr in due_transfers.iterrows():
+                    tr_name = str(tr['name']).strip()
+                    tr_new_shift = str(tr['new_shift']).strip()
+                    tr_new_sched = str(tr['new_schedule']).strip()
+                    tr_old_shift = str(tr.get('old_shift', '') or '').strip()
+                    tr_eff = str(tr['effective_date']).strip()
+                    c_tr.execute(
+                        "UPDATE Personnel SET Shift = %s, Schedule = %s WHERE Name = %s",
+                        (tr_new_shift, tr_new_sched, tr_name)
+                    )
+                    if tr_new_shift in ("A", "B", "C"):
+                        c_tr.execute(
+                            "UPDATE Overtime_Buckets SET Shift = %s WHERE Name = %s",
+                            (tr_new_shift, tr_name)
+                        )
+                    c_tr.execute("UPDATE Shift_Transfers SET Applied = TRUE WHERE id = %s", (int(tr['id']),))
+                    c_tr.execute(
+                        "INSERT INTO Audit_Log (Timestamp_ET, Admin_Name, Action_Type, Target_Date, Details) VALUES (%s, %s, %s, %s, %s)",
+                        (
+                            get_station_timestamp_str(),
+                            "System Auto-Transfer",
+                            "Scheduled Shift Transfer Applied",
+                            tr_eff,
+                            f"{tr_name} permanently moved from {tr_old_shift}-Shift to {tr_new_shift}-Shift (effective {tr_eff})"
+                        )
+                    )
+            conn.commit()
+            all_personnel_df = pd.read_sql("SELECT * FROM Personnel", conn)
+            all_personnel_df.columns = [c.lower() for c in all_personnel_df.columns]
+            all_personnel_df['hire_date'] = all_personnel_df['hire_date'].fillna('2020-01-01')
+            all_personnel_df['tie_breaker'] = pd.to_numeric(all_personnel_df['tie_breaker'], errors='coerce').fillna(9999).astype(int)
+            all_personnel_df['admin_24h_day'] = all_personnel_df['admin_24h_day'].fillna('None')
+            all_personnel_df['staffs_trucks'] = all_personnel_df['staffs_trucks'].fillna(True).astype(bool)
+            all_personnel_df['seat_restriction'] = all_personnel_df['seat_restriction'].fillna('None').replace('', 'None')
+            all_personnel_df['restriction_note'] = all_personnel_df['restriction_note'].fillna('')
+            all_personnel_df['start_date'] = all_personnel_df['start_date'].fillna('').astype(str).str.strip()
+            shift_transfers_df = pd.read_sql("SELECT * FROM Shift_Transfers ORDER BY Effective_Date ASC, id ASC", conn)
+            shift_transfers_df.columns = [c.lower() for c in shift_transfers_df.columns]
 finally:
     conn.close()
 
@@ -879,10 +954,95 @@ for _, r in all_personnel_df.iterrows():
         'Admin_24h_Day': r.get('admin_24h_day', 'None'),
         'Staffs_Trucks': bool(r.get('staffs_trucks', True)),
         'Seat_Restriction': str(r.get('seat_restriction', 'None') or 'None').strip(),
-        'Restriction_Note': str(r.get('restriction_note', '') or '').strip()
+        'Restriction_Note': str(r.get('restriction_note', '') or '').strip(),
+        'Start_Date': str(r.get('start_date', '') or '').strip()
     }
     if r['schedule'] == 'Admin':
         admin_names.add(r['name'])
+
+transfers_by_person = {}
+if not shift_transfers_df.empty:
+    for _, tr_row in shift_transfers_df.iterrows():
+        t_name = str(tr_row['name']).strip()
+        if t_name not in transfers_by_person:
+            transfers_by_person[t_name] = []
+        transfers_by_person[t_name].append({
+            'id': int(tr_row['id']),
+            'old_shift': str(tr_row.get('old_shift', '') or '').strip(),
+            'new_shift': str(tr_row['new_shift']).strip(),
+            'old_schedule': str(tr_row.get('old_schedule', 'Structural') or 'Structural').strip(),
+            'new_schedule': str(tr_row.get('new_schedule', 'Structural') or 'Structural').strip(),
+            'effective_date': str(tr_row['effective_date']).strip(),
+            'applied': bool(tr_row.get('applied', False)),
+            'notes': str(tr_row.get('notes', '') or '').strip()
+        })
+
+
+def is_person_active_on_date(person_name, check_date_str):
+    """
+    Returns False if `person_name` has a future scheduling Start_Date after `check_date_str`.
+    """
+    c_name = clean_display_name(person_name)
+    s_date = str(personnel_info.get(c_name, {}).get('Start_Date', '') or '').strip()
+    if s_date and len(s_date) >= 10:
+        return str(check_date_str) >= s_date[:10]
+    return True
+
+
+def get_effective_assignment_on_date(person_name, check_date_str):
+    """
+    Returns `(effective_shift, effective_schedule)` for `person_name` on `check_date_str`,
+    accounting for both pending future transfers (`effective_date <= check_date_str`)
+    and historical dates prior to already-applied transfers (`effective_date > check_date_str`).
+    """
+    c_name = clean_display_name(person_name)
+    p_meta = personnel_info.get(c_name, {})
+    eff_shift = str(p_meta.get('Shift', 'A') or 'A').strip()
+    eff_sched = str(p_meta.get('Schedule', 'Structural') or 'Structural').strip()
+
+    tr_list = transfers_by_person.get(c_name, [])
+    if not tr_list:
+        return eff_shift, eff_sched
+
+    # 1. Step forward through any pending (not yet applied) transfers effective on or before check_date_str
+    pending = [t for t in tr_list if not t['applied'] and t['effective_date'] <= check_date_str]
+    for t in pending:
+        eff_shift = t['new_shift']
+        eff_sched = t['new_schedule']
+
+    # 2. If check_date_str is earlier than any already-applied transfers, step backward to preserve historical shift
+    applied_after = [t for t in tr_list if t['applied'] and t['effective_date'] > check_date_str]
+    for t in reversed(applied_after):
+        if t['old_shift']:
+            eff_shift = t['old_shift']
+        if t['old_schedule']:
+            eff_sched = t['old_schedule']
+
+    return eff_shift, eff_sched
+
+
+def get_active_personnel_df_for_date(check_dt, shift_letter):
+    """
+    Returns a DataFrame of personnel active on `check_dt` whose effective shift on `check_dt`
+    matches `shift_letter` (or 'ADMIN' on weekdays), with `shift` and `schedule` updated
+    to their effective values on `check_dt`.
+    """
+    d_str = check_dt.strftime("%Y-%m-%d")
+    is_weekday = check_dt.weekday() < 5
+    rows = []
+    for _, row in all_personnel_df.iterrows():
+        p_name = row['name']
+        if not is_person_active_on_date(p_name, d_str):
+            continue
+        eff_shift, eff_sched = get_effective_assignment_on_date(p_name, d_str)
+        if eff_shift == shift_letter or (is_weekday and eff_shift == 'ADMIN'):
+            r_copy = row.copy()
+            r_copy['shift'] = eff_shift
+            r_copy['schedule'] = eff_sched
+            rows.append(r_copy)
+    if not rows:
+        return all_personnel_df.iloc[0:0].copy()
+    return pd.DataFrame(rows)
 
 def build_override_maps(ov_df_local):
     am_map = {}
@@ -911,10 +1071,7 @@ if not stats_df.empty:
 db_watches = dict(zip(aro_watch_df['watch_period'], aro_watch_df['name'])) if not aro_watch_df.empty else {}
 db_shift = selected_shift[0]
 
-if target_date.weekday() < 5:
-    personnel_df = all_personnel_df[(all_personnel_df['shift'] == db_shift) | (all_personnel_df['shift'] == 'ADMIN')]
-else:
-    personnel_df = all_personnel_df[(all_personnel_df['shift'] == db_shift)]
+personnel_df = get_active_personnel_df_for_date(target_date, db_shift)
 
 leave_df = all_leave_df[all_leave_df['target_date'] == target_date_str] if not all_leave_df.empty else pd.DataFrame()
 ot_df = all_ot_df[all_ot_df['target_date'] == target_date_str] if not all_ot_df.empty else pd.DataFrame()
@@ -1558,7 +1715,7 @@ for name, suffix in all_working_am:
     if not p_meta.get('Staffs_Trucks', True) and suffix not in ["Trade", "OT", "Guard"]:
         continue
     sen = p_meta.get('Seniority', 50)
-    sched = p_meta.get('Schedule', 'Structural')
+    _, sched = get_effective_assignment_on_date(name, target_date_str)
     if suffix in ["Trade", "OT", "Guard"]:
         sched = 'Structural'
     d_name = f"{name} ({suffix})" if suffix else name
@@ -1573,7 +1730,7 @@ for name, suffix in all_working_pm:
     if not p_meta.get('Staffs_Trucks', True) and suffix not in ["Trade", "OT", "Guard"]:
         continue
     sen = p_meta.get('Seniority', 50)
-    sched = p_meta.get('Schedule', 'Structural')
+    _, sched = get_effective_assignment_on_date(name, target_date_str)
     if suffix in ["Trade", "OT", "Guard"]:
         sched = 'Structural'
     d_name = f"{name} ({suffix})" if suffix else name
@@ -1684,7 +1841,8 @@ pm_crew.sort(key=lambda x: x["Seniority"])
 
 truck_eligible_admins = {
     n for n, meta in personnel_info.items()
-    if meta.get("Schedule") == "Admin"
+    if is_person_active_on_date(n, target_date_str)
+    and get_effective_assignment_on_date(n, target_date_str)[1] == "Admin"
     and meta.get("Staffs_Trucks", True)
     and not (n in leaves_am and n in leaves_pm)
 }
@@ -1760,10 +1918,7 @@ def simulate_single_date_roster(sim_dt, running_stats):
     sim_ov_am, sim_ov_pm = build_override_maps(ov_df)
     sim_w_dict = dict(zip(w_df['watch_period'], w_df['name'])) if not w_df.empty else {}
 
-    if sim_dt.weekday() < 5:
-        sim_pdf = all_personnel_df[(all_personnel_df['shift'] == sim_shift) | (all_personnel_df['shift'] == 'ADMIN')]
-    else:
-        sim_pdf = all_personnel_df[(all_personnel_df['shift'] == sim_shift)]
+    sim_pdf = get_active_personnel_df_for_date(sim_dt, sim_shift)
 
     s_l_am, s_l_pm, s_p_leaves = set(), set(), []
     if not l_df.empty:
@@ -1839,7 +1994,7 @@ def simulate_single_date_roster(sim_dt, running_stats):
         if not p_meta.get('Staffs_Trucks', True) and suffix not in ["Trade", "OT", "Guard"]:
             continue
         sen = p_meta.get('Seniority', 50)
-        sched = p_meta.get('Schedule', 'Structural')
+        _, sched = get_effective_assignment_on_date(name, sim_str)
         if suffix in ["Trade", "OT", "Guard"]:
             sched = 'Structural'
         d_name = f"{name} ({suffix})" if suffix else name
@@ -1854,7 +2009,7 @@ def simulate_single_date_roster(sim_dt, running_stats):
         if not p_meta.get('Staffs_Trucks', True) and suffix not in ["Trade", "OT", "Guard"]:
             continue
         sen = p_meta.get('Seniority', 50)
-        sched = p_meta.get('Schedule', 'Structural')
+        _, sched = get_effective_assignment_on_date(name, sim_str)
         if suffix in ["Trade", "OT", "Guard"]:
             sched = 'Structural'
         d_name = f"{name} ({suffix})" if suffix else name
@@ -2087,8 +2242,9 @@ if not roster_generation_error and target_date < station_today:
 headcount = [0] * 240
 for _, p in all_personnel_df.iterrows():
     name = p['name']
-    sched = str(p.get('schedule', '')).strip()
-    p_shift = str(p.get('shift', '')).strip()
+    if not is_person_active_on_date(name, target_date_str):
+        continue
+    p_shift, sched = get_effective_assignment_on_date(name, target_date_str)
     is_core = bool(p.get('core_manning', True))
     staffs_trucks_flag = bool(p.get('staffs_trucks', True))
     is_admin_member = (sched.lower() == 'admin' or p_shift.upper() == 'ADMIN')
@@ -2103,7 +2259,9 @@ for _, p in all_personnel_df.iterrows():
     if p_shift == db_shift:
         presence = [1] * 240
     elif is_admin_member and target_date.weekday() < 5:
-        if is_admin_pm_active(p, target_date.weekday()):
+        p_eff_row = dict(p)
+        p_eff_row['shift'] = p_shift
+        if is_admin_pm_active(p_eff_row, target_date.weekday()):
             presence = [1] * 240
         else:
             for i in range(80):
@@ -2517,6 +2675,18 @@ dynamic_years = sorted(list(set(range(min(2025, current_yr - 1), max(2028, curre
 if selected_page == "📋 Daily Roster":
     day_of_week_upper = target_date.strftime("%A").upper()
     st.markdown(f"<h2 style='color:{top_shift_color}; margin-top: -15px;'>{day_of_week_upper}, {target_date_str} ({selected_shift})</h2>", unsafe_allow_html=True)
+
+    effective_today_notices = []
+    if not shift_transfers_df.empty:
+        tr_today = shift_transfers_df[shift_transfers_df['effective_date'] == target_date_str]
+        for _, tr_r in tr_today.iterrows():
+            effective_today_notices.append(f"🔄 **Shift Reassignment Effective Today:** {tr_r['name']} ({tr_r['old_shift']}-Shift ➔ {tr_r['new_shift']}-Shift)")
+    for _, p_r in all_personnel_df.iterrows():
+        if str(p_r.get('start_date', '') or '').strip() == target_date_str:
+            eff_s_today, _ = get_effective_assignment_on_date(p_r['name'], target_date_str)
+            effective_today_notices.append(f"🆕 **New Hire Start Date:** {p_r['name']} ({eff_s_today}-Shift)")
+    if effective_today_notices:
+        st.info("  \n".join(effective_today_notices))
 
     col1, col2, col3, col4, col5 = st.columns([1.0, 1.15, 1.25, 1.25, 1.25])
     with col1:
@@ -3555,20 +3725,22 @@ elif selected_page == "📅 Leave Calendar":
                             s_dt = e_dt = cl_date_range
 
                         delta_d = e_dt - s_dt
-                        p_sh = personnel_info.get(cl_name, {}).get('Shift', 'A')
-                        p_sc = personnel_info.get(cl_name, {}).get('Schedule', 'Structural')
                         dates_to_log = []
                         anchor = datetime.date(2026, 9, 16)
                         for i_d in range(delta_d.days + 1):
                             cur_dt = s_dt + datetime.timedelta(days=i_d)
+                            cur_dt_str = cur_dt.strftime("%Y-%m-%d")
+                            if not is_person_active_on_date(cl_name, cur_dt_str):
+                                continue
+                            p_sh, p_sc = get_effective_assignment_on_date(cl_name, cur_dt_str)
                             if p_sc == 'Admin':
                                 if cur_dt.weekday() < 5:
-                                    dates_to_log.append(cur_dt.strftime("%Y-%m-%d"))
+                                    dates_to_log.append(cur_dt_str)
                             else:
                                 s_mod = (cur_dt - anchor).days % 3
                                 day_s = "A" if s_mod == 0 else ("B" if s_mod == 1 else "C")
                                 if p_sh == day_s:
-                                    dates_to_log.append(cur_dt.strftime("%Y-%m-%d"))
+                                    dates_to_log.append(cur_dt_str)
 
                         if not dates_to_log:
                             st.error("No assigned shift days found in that range for this person.")
@@ -3714,7 +3886,13 @@ elif selected_page == "📅 Leave Calendar":
                                     'Start_Time': t['start_time'], 'End_Time': t['end_time'], 'Total_Hours': t['total_hours']
                                 })
 
-                    core_names = all_personnel_df[(all_personnel_df['shift'] == day_shift) & (all_personnel_df['core_manning'] == True) & (all_personnel_df['staffs_trucks'] == True)]['name'].tolist()
+                    core_names = [
+                        r['name'] for _, r in all_personnel_df.iterrows()
+                        if bool(r.get('core_manning', True))
+                        and bool(r.get('staffs_trucks', True))
+                        and is_person_active_on_date(r['name'], date_str)
+                        and get_effective_assignment_on_date(r['name'], date_str)[0] == day_shift
+                    ]
 
                     full_day_leaves = [l['name'] for _, l in day_leave.iterrows() if float(l['total_hours']) >= 24.0] if not day_leave.empty else []
                     full_day_trade_offs = [t['Off_Name'] for t in day_trades if float(t['Total_Hours']) >= 24.0]
@@ -3724,12 +3902,20 @@ elif selected_page == "📅 Leave Calendar":
                     est_manning = len(core_names) - core_on_leave - core_trading_off + len(day_ot) + len(day_trades)
 
                     if est_manning < 9 and current_date.weekday() < 5:
-                        admin_names_list = all_personnel_df[(all_personnel_df['shift'] == 'ADMIN') & (all_personnel_df['staffs_trucks'] == True)]['name'].tolist()
+                        admin_names_list = [
+                            r['name'] for _, r in all_personnel_df.iterrows()
+                            if bool(r.get('staffs_trucks', True))
+                            and is_person_active_on_date(r['name'], date_str)
+                            and get_effective_assignment_on_date(r['name'], date_str)[0] == 'ADMIN'
+                        ]
                         admins_on_leave = len([n for n in full_day_leaves if n in admin_names_list]) + len([n for n in full_day_trade_offs if n in admin_names_list])
                         available_admins = max(0, len(admin_names_list) - admins_on_leave)
                         est_manning += min((9 - est_manning), available_admins)
 
                     manning_color = "green" if est_manning >= 9 else "red"
+
+                    day_transfers_eff = shift_transfers_df[shift_transfers_df['effective_date'] == date_str] if not shift_transfers_df.empty else pd.DataFrame()
+                    day_new_starts = all_personnel_df[all_personnel_df['start_date'] == date_str] if not all_personnel_df.empty else pd.DataFrame()
 
                     with st.container(border=True):
                         st.markdown(
@@ -3737,6 +3923,19 @@ elif selected_page == "📅 Leave Calendar":
                             f"<div style='color:{manning_color}; font-size:1.0em; font-weight:bold; margin-bottom: 4px; text-align: center;'>Manning: {est_manning}</div>",
                             unsafe_allow_html=True
                         )
+                        if not day_transfers_eff.empty:
+                            for _, tr_c in day_transfers_eff.iterrows():
+                                st.markdown(
+                                    f"<div style='font-size:0.75em; background:#e3f2fd; color:#0d47a1; padding:2px 4px; border-radius:3px; margin-bottom:3px; text-align:center; font-weight:600;'>🔄 {tr_c['name']} ({tr_c['old_shift']}➔{tr_c['new_shift']})</div>",
+                                    unsafe_allow_html=True
+                                )
+                        if not day_new_starts.empty:
+                            for _, ns_c in day_new_starts.iterrows():
+                                ns_sh, _ = get_effective_assignment_on_date(ns_c['name'], date_str)
+                                st.markdown(
+                                    f"<div style='font-size:0.75em; background:#e8f5e9; color:#1b5e20; padding:2px 4px; border-radius:3px; margin-bottom:3px; text-align:center; font-weight:600;'>🆕 {ns_c['name']} Starts ({ns_sh})</div>",
+                                    unsafe_allow_html=True
+                                )
 
                         cal_leave_type_opts = sorted([
                             "Annual Leave", "Sick Leave", "Paternity Leave", "Union Leave", "Bereavement Leave",
@@ -4104,21 +4303,22 @@ elif selected_page == "✍️ Data Entry" and is_admin:
                         start_dt = end_dt = l_date_range
 
                     delta = end_dt - start_dt
-                    p_shift = personnel_info.get(l_name, {}).get('Shift', 'A')
-                    p_sched = personnel_info.get(l_name, {}).get('Schedule', 'Structural')
-
                     dates_to_log = []
                     anchor = datetime.date(2026, 9, 16)
                     for i in range(delta.days + 1):
                         cur_dt = start_dt + datetime.timedelta(days=i)
+                        cur_dt_str = cur_dt.strftime("%Y-%m-%d")
+                        if not is_person_active_on_date(l_name, cur_dt_str):
+                            continue
+                        p_shift, p_sched = get_effective_assignment_on_date(l_name, cur_dt_str)
                         if p_sched == 'Admin':
                             if cur_dt.weekday() < 5:
-                                dates_to_log.append(cur_dt.strftime("%Y-%m-%d"))
+                                dates_to_log.append(cur_dt_str)
                         else:
                             s_mod = (cur_dt - anchor).days % 3
                             day_s = "A" if s_mod == 0 else ("B" if s_mod == 1 else "C")
                             if p_shift == day_s:
-                                dates_to_log.append(cur_dt.strftime("%Y-%m-%d"))
+                                dates_to_log.append(cur_dt_str)
 
                     if not dates_to_log:
                         st.error("No assigned shift days found in that range for this person.")
@@ -4250,8 +4450,15 @@ elif selected_page == "✍️ Data Entry" and is_admin:
         st.caption("Seniority 1-10 are reserved for Officers. Firefighters (11+) are automatically sorted and shifted up based on Hire Date and 4-Digit Tie Breaker (lower wins).")
 
         display_df = all_personnel_df.copy()
+        pending_tr_map = {}
+        if not shift_transfers_df.empty:
+            for _, pt in shift_transfers_df[shift_transfers_df['applied'] == False].iterrows():
+                pt_n = str(pt['name']).strip()
+                tag = f"➔ {pt['new_shift']} ({pt['effective_date']})"
+                pending_tr_map[pt_n] = (pending_tr_map[pt_n] + ", " + tag) if pt_n in pending_tr_map else tag
+        display_df['pending_transfer'] = display_df['name'].map(pending_tr_map).fillna('')
         display_cols = [
-            'seniority', 'name', 'shift', 'schedule', 'admin_24h_day',
+            'seniority', 'name', 'shift', 'pending_transfer', 'start_date', 'schedule', 'admin_24h_day',
             'seat_restriction', 'restriction_note',
             'hire_date', 'tie_breaker', 'core_manning', 'staffs_trucks',
             'emr', 'emt', 'paramedic',
@@ -4351,7 +4558,7 @@ elif selected_page == "✍️ Data Entry" and is_admin:
                     "Hire Date / Seniority Date",
                     value=get_station_today(),
                     min_value=datetime.date(1990, 1, 1),
-                    max_value=get_station_today() + datetime.timedelta(days=365)
+                    max_value=get_station_today() + datetime.timedelta(days=730)
                 )
                 a_tie = h_col2.number_input(
                     "Tie Breaker (4-Digit, Lower Wins)",
@@ -4360,6 +4567,18 @@ elif selected_page == "✍️ Data Entry" and is_admin:
                     value=9999,
                     step=1,
                     help="4-digit number used to break seniority ties when Hire Dates are identical. Lower number wins."
+                )
+                a_use_start_dt = st.checkbox(
+                    "🆕 Set Future Scheduling Start Date (New Hire)",
+                    value=False,
+                    help="Check this for new hires starting on a future date. They will NOT be scheduled on rosters or counted in manning before this date."
+                )
+                a_start_dt = st.date_input(
+                    "Scheduling Start Date (First Day on Shift)",
+                    value=get_station_today(),
+                    min_value=datetime.date(2020, 1, 1),
+                    max_value=get_station_today() + datetime.timedelta(days=730),
+                    help="Used when the checkbox above is checked (or automatically if Hire Date is in the future)."
                 )
                 a_shift = st.selectbox("Shift", ["A", "B", "C", "ADMIN"])
                 a_sched = st.selectbox("Schedule", ["Structural", "Admin"])
@@ -4402,6 +4621,12 @@ elif selected_page == "✍️ Data Entry" and is_admin:
                         conn = get_db_connection()
                         try:
                             c = conn.cursor()
+                            if a_use_start_dt:
+                                final_start_str = a_start_dt.strftime("%Y-%m-%d")
+                            elif a_hire > get_station_today():
+                                final_start_str = a_hire.strftime("%Y-%m-%d")
+                            else:
+                                final_start_str = ""
                             c.execute(
                                 """INSERT INTO Personnel (
                                     Name, Seniority, Core_Manning, Schedule, Shift,
@@ -4410,8 +4635,8 @@ elif selected_page == "✍️ Data Entry" and is_admin:
                                     Instructor, Instructor_2, Instructor_3,
                                     EMR, EMT, Paramedic,
                                     Hire_Date, Tie_Breaker, Admin_24h_Day, Staffs_Trucks,
-                                    Seat_Restriction, Restriction_Note
-                                ) VALUES (%s, 999, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                                    Seat_Restriction, Restriction_Note, Start_Date
+                                ) VALUES (%s, 999, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                                 (
                                     a_name.strip(), a_core, a_sched, a_shift,
                                     a_off1, a_off2, a_off3, a_off4,
@@ -4419,10 +4644,11 @@ elif selected_page == "✍️ Data Entry" and is_admin:
                                     a_inst, a_inst2, a_inst3,
                                     a_emr, a_emt, a_med,
                                     a_hire.strftime("%Y-%m-%d"), int(a_tie), a_admin_day, a_staffs,
-                                    a_seat_rest, a_rest_note.strip()
+                                    a_seat_rest, a_rest_note.strip(), final_start_str
                                 )
                             )
-                            log_audit_event(c, "Personnel Added", station_today_str, f"Added {a_name.strip()} (Shift: {a_shift}, Sched: {a_sched}, Hire: {a_hire.strftime('%Y-%m-%d')}, Tie: {int(a_tie)})")
+                            start_note = f", Start Date: {final_start_str}" if final_start_str else ""
+                            log_audit_event(c, "Personnel Added", station_today_str, f"Added {a_name.strip()} (Shift: {a_shift}, Sched: {a_sched}, Hire: {a_hire.strftime('%Y-%m-%d')}, Tie: {int(a_tie)}{start_note})")
                             conn.commit()
                         finally:
                             conn.close()
@@ -4467,7 +4693,7 @@ elif selected_page == "✍️ Data Entry" and is_admin:
                         "Hire Date",
                         value=curr_hire,
                         min_value=min_hire_dt,
-                        max_value=get_station_today() + datetime.timedelta(days=365)
+                        max_value=get_station_today() + datetime.timedelta(days=730)
                     )
                     e_tie = eh_col2.number_input(
                         "Tie Breaker (4-Digit, Lower Wins)",
@@ -4477,7 +4703,24 @@ elif selected_page == "✍️ Data Entry" and is_admin:
                         step=1,
                         help="4-digit number used to break seniority ties when Hire Dates are identical. Lower number wins."
                     )
-                    e_shift = st.selectbox("Shift", ["A", "B", "C", "ADMIN"], index=["A", "B", "C", "ADMIN"].index(target_data['shift']))
+                    curr_start_str = str(target_data.get('start_date', '') or '').strip()
+                    has_curr_start = bool(curr_start_str and len(curr_start_str) >= 10)
+                    try:
+                        curr_start_dt = datetime.datetime.strptime(curr_start_str[:10], "%Y-%m-%d").date() if has_curr_start else get_station_today()
+                    except Exception:
+                        curr_start_dt = get_station_today()
+                    e_use_start_dt = st.checkbox(
+                        "🆕 Restrict Scheduling Until Start Date",
+                        value=has_curr_start,
+                        help="Uncheck to clear the scheduling start date restriction."
+                    )
+                    e_start_dt = st.date_input(
+                        "Scheduling Start Date (First Day on Shift)",
+                        value=curr_start_dt,
+                        min_value=min(datetime.date(2020, 1, 1), curr_start_dt),
+                        max_value=get_station_today() + datetime.timedelta(days=730)
+                    )
+                    e_shift = st.selectbox("Current Shift (Immediate Change)", ["A", "B", "C", "ADMIN"], index=["A", "B", "C", "ADMIN"].index(target_data['shift']))
                     e_sched = st.selectbox("Schedule", ["Structural", "Admin"], index=["Structural", "Admin"].index(target_data['schedule']))
                     e_admin_day = st.selectbox("Admin 24h Weekday (if Admin Schedule)", ADMIN_DAY_OPTIONS, index=ADMIN_DAY_OPTIONS.index(curr_admin_day))
 
@@ -4521,6 +4764,7 @@ elif selected_page == "✍️ Data Entry" and is_admin:
                         conn = get_db_connection()
                         try:
                             c = conn.cursor()
+                            final_e_start_str = e_start_dt.strftime("%Y-%m-%d") if e_use_start_dt else ""
                             c.execute(
                                 """UPDATE Personnel SET
                                     Seniority=%s, Shift=%s, Schedule=%s, Core_Manning=%s,
@@ -4530,7 +4774,7 @@ elif selected_page == "✍️ Data Entry" and is_admin:
                                     Instructor=%s, Instructor_2=%s, Instructor_3=%s,
                                     EMR=%s, EMT=%s, Paramedic=%s,
                                     Admin_24h_Day=%s, Staffs_Trucks=%s,
-                                    Seat_Restriction=%s, Restriction_Note=%s
+                                    Seat_Restriction=%s, Restriction_Note=%s, Start_Date=%s
                                 WHERE Name=%s""",
                                 (
                                     e_sen, e_shift, e_sched, e_core,
@@ -4541,6 +4785,7 @@ elif selected_page == "✍️ Data Entry" and is_admin:
                                     e_emr, e_emt, e_med,
                                     e_admin_day, e_staffs,
                                     e_seat_rest, e_rest_note.strip() if e_seat_rest != "None" else "",
+                                    final_e_start_str,
                                     edit_target
                                 )
                             )
@@ -4559,7 +4804,8 @@ elif selected_page == "✍️ Data Entry" and is_admin:
                             c = conn.cursor()
                             c.execute("DELETE FROM Personnel WHERE Name = %s", (edit_target,))
                             c.execute("DELETE FROM Overtime_Buckets WHERE Name = %s", (edit_target,))
-                            log_audit_event(c, "Personnel Deleted", station_today_str, f"Deleted {edit_target} from Personnel and Overtime_Buckets")
+                            c.execute("DELETE FROM Shift_Transfers WHERE Name = %s", (edit_target,))
+                            log_audit_event(c, "Personnel Deleted", station_today_str, f"Deleted {edit_target} from Personnel, Overtime_Buckets, and Shift_Transfers")
                             conn.commit()
                         finally:
                             conn.close()
@@ -4567,6 +4813,119 @@ elif selected_page == "✍️ Data Entry" and is_admin:
                         st.success(f"Deleted {edit_target} from roster. Firefighters shifted up.")
                         time.sleep(1.5)
                         st.rerun()
+
+        st.divider()
+        st.markdown("#### 🔄 Scheduled Permanent Shift Reassignments (Future Effective Dates)")
+        st.caption("Schedule members to permanently move shifts on a specific future date. Before the effective date, they remain on their current shift across the Daily Roster, Rolling Forecast, OT Shortage calculator, and Leave Calendar. On and after the effective date, they automatically move to their new shift (and their Personnel & OT Canvass Shift automatically update once that date arrives).")
+
+        tr_col1, tr_col2 = st.columns([1, 1.25])
+        with tr_col1:
+            st.markdown("##### 📅 Schedule a Shift Transfer")
+            with st.form("schedule_shift_transfer_form", clear_on_submit=True):
+                tr_person = st.selectbox("Select Member", all_names, key="tr_person_sel")
+                tr_new_shift = st.selectbox("New Permanent Shift", ["A", "B", "C", "ADMIN"], key="tr_new_sh_sel")
+                tr_eff_date = st.date_input(
+                    "Effective Date",
+                    value=get_station_today() + datetime.timedelta(days=1),
+                    min_value=datetime.date(2025, 1, 1),
+                    max_value=get_station_today() + datetime.timedelta(days=730),
+                    key="tr_eff_dt"
+                )
+                tr_notes = st.text_input("Notes (Optional)", placeholder="e.g., Permanent shift bid / reassignment", key="tr_notes_in")
+
+                if st.form_submit_button("Schedule Permanent Shift Change", type="primary", use_container_width=True):
+                    eff_str = tr_eff_date.strftime("%Y-%m-%d")
+                    # Determine what shift they are on the day BEFORE the effective date
+                    prev_day_str = (tr_eff_date - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+                    old_sh, old_sc = get_effective_assignment_on_date(tr_person, prev_day_str)
+                    new_sc = "Admin" if tr_new_shift == "ADMIN" else "Structural"
+
+                    if old_sh == tr_new_shift:
+                        st.error(f"{tr_person} is already assigned to {tr_new_shift}-Shift on {prev_day_str}. Choose a different target shift.")
+                    else:
+                        conn = get_db_connection()
+                        try:
+                            c = conn.cursor()
+                            is_immediate = (eff_str <= station_today_str)
+                            # Replace any existing unapplied transfer for the same person on the exact same date
+                            c.execute(
+                                "DELETE FROM Shift_Transfers WHERE Name = %s AND Effective_Date = %s AND Applied = FALSE",
+                                (tr_person, eff_str)
+                            )
+                            c.execute(
+                                """INSERT INTO Shift_Transfers
+                                   (Name, Old_Shift, New_Shift, Old_Schedule, New_Schedule, Effective_Date, Applied, Notes, Created_By, Created_At)
+                                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                                (
+                                    tr_person, old_sh, tr_new_shift, old_sc, new_sc,
+                                    eff_str, is_immediate, tr_notes.strip(), current_admin_name, get_station_timestamp_str()
+                                )
+                            )
+                            if is_immediate:
+                                c.execute(
+                                    "UPDATE Personnel SET Shift = %s, Schedule = %s WHERE Name = %s",
+                                    (tr_new_shift, new_sc, tr_person)
+                                )
+                                if tr_new_shift in ("A", "B", "C"):
+                                    c.execute(
+                                        "UPDATE Overtime_Buckets SET Shift = %s WHERE Name = %s",
+                                        (tr_new_shift, tr_person)
+                                    )
+                            log_audit_event(
+                                c,
+                                "Shift Transfer Scheduled",
+                                eff_str,
+                                f"Scheduled {tr_person}: {old_sh}-Shift ➔ {tr_new_shift}-Shift effective {eff_str}" + (f" ({tr_notes.strip()})" if tr_notes.strip() else "")
+                            )
+                            conn.commit()
+                        finally:
+                            conn.close()
+                        st.success(f"✅ Scheduled {tr_person} to move from {old_sh}-Shift to {tr_new_shift}-Shift effective {eff_str}!")
+                        time.sleep(1)
+                        st.rerun()
+
+        with tr_col2:
+            st.markdown("##### 📋 Upcoming Scheduled Shift Transfers")
+            pending_trs = shift_transfers_df[shift_transfers_df['applied'] == False] if not shift_transfers_df.empty else pd.DataFrame()
+            applied_trs = shift_transfers_df[shift_transfers_df['applied'] == True] if not shift_transfers_df.empty else pd.DataFrame()
+
+            if pending_trs.empty:
+                st.info("No upcoming shift transfers scheduled.")
+            else:
+                for _, pt in pending_trs.iterrows():
+                    with st.container(border=True):
+                        tc_a, tc_b = st.columns([4.5, 1.2])
+                        note_str = f"  \n📝 *{pt['notes']}*" if str(pt.get('notes', '') or '').strip() else ""
+                        tc_a.markdown(
+                            f"🔄 **{pt['name']}**: `{pt['old_shift']}-Shift` ➔ `{pt['new_shift']}-Shift`  \n"
+                            f"📅 Effective: **{pt['effective_date']}**{note_str}"
+                        )
+                        if tc_b.button("🗑️ Cancel", key=f"del_pend_tr_{pt['id']}", use_container_width=True):
+                            conn = get_db_connection()
+                            try:
+                                c = conn.cursor()
+                                c.execute("DELETE FROM Shift_Transfers WHERE id = %s", (int(pt['id']),))
+                                log_audit_event(c, "Shift Transfer Cancelled", str(pt['effective_date']), f"Cancelled scheduled transfer for {pt['name']} ({pt['old_shift']} ➔ {pt['new_shift']})")
+                                conn.commit()
+                            finally:
+                                conn.close()
+                            st.rerun()
+
+            if not applied_trs.empty:
+                with st.expander(f"📜 Completed / Historical Shift Transfers ({len(applied_trs)})"):
+                    for _, at in applied_trs.sort_values(by='effective_date', ascending=False).iterrows():
+                        hc1, hc2 = st.columns([4.5, 1])
+                        hc1.markdown(f"✅ **{at['name']}**: `{at['old_shift']}` ➔ `{at['new_shift']}` *(Effective {at['effective_date']})*")
+                        if hc2.button("🗑️", key=f"del_hist_tr_{at['id']}", use_container_width=True, help="Remove historical transfer record"):
+                            conn = get_db_connection()
+                            try:
+                                c = conn.cursor()
+                                c.execute("DELETE FROM Shift_Transfers WHERE id = %s", (int(at['id']),))
+                                log_audit_event(c, "Shift Transfer Record Deleted", str(at['effective_date']), f"Removed historical transfer record for {at['name']}")
+                                conn.commit()
+                            finally:
+                                conn.close()
+                            st.rerun()
 
     # ----------------------------------------
     # TAB 5: OVERTIME BUCKETS
@@ -4820,7 +5179,7 @@ elif selected_page == "✍️ Data Entry" and is_admin:
                 conn = get_db_connection()
                 try:
                     table_queries = {
-                        "Personnel": "SELECT name, seniority, core_manning, staffs_trucks, seat_restriction, restriction_note, schedule, shift, emr, emt, paramedic, officer_1, officer_2, officer_3, officer_4, inspector, inspector_2, inspector_3, instructor, instructor_2, instructor_3, hire_date, tie_breaker, admin_24h_day FROM Personnel",
+                        "Personnel": "SELECT name, seniority, core_manning, staffs_trucks, seat_restriction, restriction_note, start_date, schedule, shift, emr, emt, paramedic, officer_1, officer_2, officer_3, officer_4, inspector, inspector_2, inspector_3, instructor, instructor_2, instructor_3, hire_date, tie_breaker, admin_24h_day FROM Personnel",
                         "Overtime_Buckets": "SELECT name, seniority, shift, current_hours, contact FROM Overtime_Buckets",
                         "Leave_Ledger": "SELECT id, target_date, name, leave_type, start_time, end_time, total_hours FROM Leave_Ledger",
                         "Overtime_Log": "SELECT id, target_date, name, ot_type, start_time, end_time, total_hours FROM Overtime_Log",
@@ -4835,7 +5194,8 @@ elif selected_page == "✍️ Data Entry" and is_admin:
                         "Audit_Log": "SELECT id, Timestamp_ET, Admin_Name, Action_Type, Target_Date, Details FROM Audit_Log",
                         "Daily_Notes": "SELECT Target_Date, Notes_Text, Updated_By, Updated_At FROM Daily_Notes",
                         "Extra_Station_Details": "SELECT id, Target_Date, Task, Assigned_To, Created_By FROM Extra_Station_Details",
-                        "Recurring_Reminders": "SELECT id, Title, Rule_Type, Day_Val, Weekday_Val, Display_Section, Assigned_To, Active, Created_By FROM Recurring_Reminders"
+                        "Recurring_Reminders": "SELECT id, Title, Rule_Type, Day_Val, Weekday_Val, Display_Section, Assigned_To, Active, Created_By FROM Recurring_Reminders",
+                        "Shift_Transfers": "SELECT id, Name, Old_Shift, New_Shift, Old_Schedule, New_Schedule, Effective_Date, Applied, Notes, Created_By, Created_At FROM Shift_Transfers"
                     }
 
                     output = io.BytesIO()
@@ -4884,7 +5244,7 @@ elif selected_page == "✍️ Data Entry" and is_admin:
                                 conn = get_db_connection()
                                 c = conn.cursor()
 
-                                all_possible_sheets = core_sheets + ["Station_Events", "Apparatus", "Admin_Users", "Audit_Log", "Daily_Notes", "Extra_Station_Details", "Recurring_Reminders"]
+                                all_possible_sheets = core_sheets + ["Station_Events", "Apparatus", "Admin_Users", "Audit_Log", "Daily_Notes", "Extra_Station_Details", "Recurring_Reminders", "Shift_Transfers"]
 
                                 for t in reversed(all_possible_sheets):
                                     if t in excel_file.sheet_names:
