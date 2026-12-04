@@ -79,23 +79,103 @@ def get_station_timestamp_str():
         return (datetime.datetime.utcnow() - datetime.timedelta(hours=4)).strftime("%Y-%m-%d %H:%M:%S")
 
 
-SEAT_RESTRICTION_OPTIONS = [
-    "None",
-    "Grounded: Backseat Only (E-221 / R-221 FF Seats — Still Drives Crash)",
-    "Grounded: Backseat & ARO Only (No Officer / No Structural Driver)",
-    "No Officer Seats (Driver, Backseat & ARO Allowed)",
-    "No Engine Driver (R-221 Driver, Backseat & ARO Allowed)",
-    "No Rescue Driver (E-221 Driver, Backseat & ARO Allowed)"
+# Checkbox-Based Per-Seat Eligibility Definitions (Checked = Eligible, Unchecked = Ineligible)
+# Format: (canonical_seat_key, display_label, ui_group)
+SEAT_ELIGIBILITY_ITEMS = [
+    ("CH-222 | AC", "CH-222 AC", "Officers & ARO"),
+    ("E-221 | Station Captain", "E-221 Station Captain", "Officers & ARO"),
+    ("R-221 | Crew Chief", "R-221 Crew Chief", "Officers & ARO"),
+    ("ARO | 0700-1200 (Float)", "ARO (Float & Watches)", "Officers & ARO"),
+    ("E-221 | Driver/Operator", "E-221 Driver/Operator", "E-221 (Engine)"),
+    ("E-221 | Firefighter 1", "E-221 Firefighter 1", "E-221 (Engine)"),
+    ("E-221 | Firefighter 2", "E-221 Firefighter 2", "E-221 (Engine)"),
+    ("R-221 | Driver/Operator", "R-221 Driver/Operator", "R-221 & Cross-Staff"),
+    ("R-221 | Firefighter 1", "R-221 Firefighter 1", "R-221 & Cross-Staff"),
+    ("Crash | Driver", "Crash Trucks (Driver)", "R-221 & Cross-Staff"),
+    ("Tanker | Driver", "Tanker (Driver)", "R-221 & Cross-Staff"),
 ]
+SEAT_ELIGIBILITY_KEYS = [item[0] for item in SEAT_ELIGIBILITY_ITEMS]
+SEAT_ELIGIBILITY_LABEL_MAP = {item[0]: item[1] for item in SEAT_ELIGIBILITY_ITEMS}
+SEAT_ELIGIBILITY_GROUPS = ["Officers & ARO", "E-221 (Engine)", "R-221 & Cross-Staff"]
 
-SEAT_RESTRICTION_LABELS = {
-    "None": "🟢 Normal Rotation (No Restrictions)",
-    "Grounded: Backseat Only (E-221 / R-221 FF Seats — Still Drives Crash)": "⚠️ Grounded: Backseat Only (E-221 / R-221 FF Seats — Still Drives Crash)",
-    "Grounded: Backseat & ARO Only (No Officer / No Structural Driver)": "⚠️ Grounded: Backseat & ARO Only (No Officer / No Structural Driver)",
-    "No Officer Seats (Driver, Backseat & ARO Allowed)": "🚫 No Officer Seats (Driver, Backseat & ARO Allowed)",
-    "No Engine Driver (R-221 Driver, Backseat & ARO Allowed)": "🚫 No Engine Driver (R-221 Driver, Backseat & ARO Allowed)",
-    "No Rescue Driver (E-221 Driver, Backseat & ARO Allowed)": "🚫 No Rescue Driver (E-221 Driver, Backseat & ARO Allowed)"
+# Backward-compatible mapping for any legacy dropdown strings still stored in the database
+LEGACY_RESTRICTION_TO_BLOCKED = {
+    "Grounded: Backseat Only (E-221 / R-221 FF Seats — Still Drives Crash)": {
+        "CH-222 | AC", "E-221 | Station Captain", "R-221 | Crew Chief",
+        "E-221 | Driver/Operator", "R-221 | Driver/Operator", "ARO | 0700-1200 (Float)"
+    },
+    "Grounded: Backseat & ARO Only (No Officer / No Structural Driver)": {
+        "CH-222 | AC", "E-221 | Station Captain", "R-221 | Crew Chief",
+        "E-221 | Driver/Operator", "R-221 | Driver/Operator"
+    },
+    "No Officer Seats (Driver, Backseat & ARO Allowed)": {
+        "CH-222 | AC", "E-221 | Station Captain", "R-221 | Crew Chief"
+    },
+    "No Engine Driver (R-221 Driver, Backseat & ARO Allowed)": {
+        "E-221 | Driver/Operator"
+    },
+    "No Rescue Driver (E-221 Driver, Backseat & ARO Allowed)": {
+        "R-221 | Driver/Operator"
+    },
 }
+
+
+def parse_blocked_seats(raw_val):
+    """
+    Parses a Personnel.Seat_Restriction string into a set of canonical ineligible seat keys.
+    Empty or 'None' means eligible for all seats. Supports both new 'BLOCKED:...' format
+    and legacy dropdown strings seamlessly.
+    """
+    val = str(raw_val or "").strip()
+    if not val or val.lower() in ("none", "nan", "all"):
+        return set()
+    if val in LEGACY_RESTRICTION_TO_BLOCKED:
+        return set(LEGACY_RESTRICTION_TO_BLOCKED[val])
+    if val.startswith("BLOCKED:"):
+        raw_items = val[len("BLOCKED:"):].split(",")
+        return {s.strip() for s in raw_items if s.strip() in SEAT_ELIGIBILITY_LABEL_MAP}
+    return set()
+
+
+def encode_blocked_seats(blocked_set):
+    """Encodes a set of ineligible seat keys into the canonical DB string ('None' if all eligible)."""
+    ordered = [k for k in SEAT_ELIGIBILITY_KEYS if k in blocked_set]
+    if not ordered:
+        return "None"
+    return "BLOCKED:" + ",".join(ordered)
+
+
+def format_restriction_summary(raw_val):
+    """Returns a clean human-readable summary of ineligible seats for tables, cards, and audit logs."""
+    blocked = parse_blocked_seats(raw_val)
+    if not blocked:
+        return "All Eligible"
+    labels = [SEAT_ELIGIBILITY_LABEL_MAP[k] for k in SEAT_ELIGIBILITY_KEYS if k in blocked]
+    return "Ineligible: " + ", ".join(labels)
+
+
+def render_seat_eligibility_checkboxes(key_prefix, initial_blocked_set):
+    """
+    Renders grouped seat eligibility checkboxes (Checked = Eligible, Unchecked = Ineligible)
+    across 3 columns and returns the resulting set of blocked (unchecked) seat keys.
+    """
+    st.markdown("**Seat Assignment Eligibility** *(Checked = Eligible, Unchecked = Ineligible)*")
+    cols = st.columns(3)
+    blocked_out = set()
+    for col_idx, grp_name in enumerate(SEAT_ELIGIBILITY_GROUPS):
+        with cols[col_idx]:
+            st.caption(f"**{grp_name}**")
+            for seat_key, seat_lbl, item_grp in SEAT_ELIGIBILITY_ITEMS:
+                if item_grp != grp_name:
+                    continue
+                is_elig = st.checkbox(
+                    seat_lbl,
+                    value=(seat_key not in initial_blocked_set),
+                    key=f"{key_prefix}_{seat_key}"
+                )
+                if not is_elig:
+                    blocked_out.add(seat_key)
+    return blocked_out
 
 
 def get_icon(entry_type):
@@ -1173,48 +1253,30 @@ def apply_cross_staffing_and_watches(rigs, d_watches, oos_list_local):
                     return True
         return False
 
-    # 1. Standard Primary Crash Truck Placements (for in-service Crash trucks)
-    if "Crash-4" not in oos_list_local and not is_empty(E_Capt) and not already_on_any_crash(E_Capt):
-        if is_empty(rigs["Crash-4"]["Driver"]):
-            rigs["Crash-4"]["Driver"] = E_Capt
-        elif is_empty(rigs["Crash-4"]["Crew Chief"]):
-            rigs["Crash-4"]["Crew Chief"] = E_Capt
+    # 1. Standard Primary Crash Truck Placements (for in-service Crash trucks, respecting Crash Driver eligibility)
+    primary_crash_pairs = [
+        ("Crash-4", E_Capt),
+        ("Crash-8", E_FF2),
+        ("Crash-1", E_Driver),
+        ("Crash-3", E_FF1),
+    ]
+    for c_rig, p_name in primary_crash_pairs:
+        if is_empty(p_name) or already_on_any_crash(p_name):
+            continue
+        if c_rig not in oos_list_local:
+            can_drive_crash = is_seat_allowed(p_name, c_rig, "Driver")
+            if can_drive_crash and is_empty(rigs[c_rig]["Driver"]):
+                rigs[c_rig]["Driver"] = p_name
+            elif is_empty(rigs[c_rig]["Crew Chief"]):
+                rigs[c_rig]["Crew Chief"] = p_name
+            elif not can_drive_crash and is_empty(rigs[c_rig].get("Firefighter", "")):
+                rigs[c_rig]["Firefighter"] = p_name
+            else:
+                displaced_crash_personnel.append(p_name)
         else:
-            displaced_crash_personnel.append(E_Capt)
-    elif "Crash-4" in oos_list_local and not is_empty(E_Capt) and not already_on_any_crash(E_Capt):
-        displaced_crash_personnel.append(E_Capt)
+            displaced_crash_personnel.append(p_name)
 
-    if "Crash-8" not in oos_list_local and not is_empty(E_FF2) and not already_on_any_crash(E_FF2):
-        if is_empty(rigs["Crash-8"]["Driver"]):
-            rigs["Crash-8"]["Driver"] = E_FF2
-        elif is_empty(rigs["Crash-8"]["Crew Chief"]):
-            rigs["Crash-8"]["Crew Chief"] = E_FF2
-        else:
-            displaced_crash_personnel.append(E_FF2)
-    elif "Crash-8" in oos_list_local and not is_empty(E_FF2) and not already_on_any_crash(E_FF2):
-        displaced_crash_personnel.append(E_FF2)
-
-    if "Crash-1" not in oos_list_local and not is_empty(E_Driver) and not already_on_any_crash(E_Driver):
-        if is_empty(rigs["Crash-1"]["Driver"]):
-            rigs["Crash-1"]["Driver"] = E_Driver
-        elif is_empty(rigs["Crash-1"]["Crew Chief"]):
-            rigs["Crash-1"]["Crew Chief"] = E_Driver
-        else:
-            displaced_crash_personnel.append(E_Driver)
-    elif "Crash-1" in oos_list_local and not is_empty(E_Driver) and not already_on_any_crash(E_Driver):
-        displaced_crash_personnel.append(E_Driver)
-
-    if "Crash-3" not in oos_list_local and not is_empty(E_FF1) and not already_on_any_crash(E_FF1):
-        if is_empty(rigs["Crash-3"]["Driver"]):
-            rigs["Crash-3"]["Driver"] = E_FF1
-        elif is_empty(rigs["Crash-3"]["Crew Chief"]):
-            rigs["Crash-3"]["Crew Chief"] = E_FF1
-        else:
-            displaced_crash_personnel.append(E_FF1)
-    elif "Crash-3" in oos_list_local and not is_empty(E_FF1) and not already_on_any_crash(E_FF1):
-        displaced_crash_personnel.append(E_FF1)
-
-    # 2. Rescue -> Tanker & OOS Rescue Cascade
+    # 2. Rescue -> Tanker & OOS Rescue Cascade (respecting Tanker Driver eligibility)
     if "Tanker" not in oos_list_local:
         tanker_existing_clean = {
             clean_display_name(rigs["Tanker"]["Crew Chief"]),
@@ -1225,12 +1287,14 @@ def apply_cross_staffing_and_watches(rigs, d_watches, oos_list_local):
                 rigs["Tanker"]["Crew Chief"] = R_CC
                 tanker_existing_clean.add(clean_display_name(R_CC))
         if is_empty(rigs["Tanker"]["Driver"]):
-            if not is_empty(R_FF1) and clean_display_name(R_FF1) not in tanker_existing_clean:
-                rigs["Tanker"]["Driver"] = R_FF1
-                tanker_existing_clean.add(clean_display_name(R_FF1))
-            elif not is_empty(R_Driver) and clean_display_name(R_Driver) not in tanker_existing_clean:
-                rigs["Tanker"]["Driver"] = R_Driver
-                tanker_existing_clean.add(clean_display_name(R_Driver))
+            tanker_drv_cands = [
+                cand for cand in [R_FF1, R_Driver]
+                if not is_empty(cand) and clean_display_name(cand) not in tanker_existing_clean
+            ]
+            elig_tanker_drvs = [cand for cand in tanker_drv_cands if is_seat_allowed(cand, "Tanker", "Driver")]
+            if elig_tanker_drvs:
+                rigs["Tanker"]["Driver"] = elig_tanker_drvs[0]
+                tanker_existing_clean.add(clean_display_name(elig_tanker_drvs[0]))
 
     if "R-221" in oos_list_local:
         for person in [R_CC, R_Driver, R_FF1]:
@@ -1244,17 +1308,18 @@ def apply_cross_staffing_and_watches(rigs, d_watches, oos_list_local):
         if is_empty(person) or already_on_any_crash(person):
             continue
         placed = False
+        can_drive_crash = is_seat_allowed(person, "Crash", "Driver")
         # Pass 1: Fill up to 2 seats per in-service Crash truck
         for target_rig in in_service_crashes:
             if is_empty(rigs[target_rig]["Crew Chief"]):
                 rigs[target_rig]["Crew Chief"] = person
                 placed = True
                 break
-            elif is_empty(rigs[target_rig]["Driver"]):
+            elif can_drive_crash and is_empty(rigs[target_rig]["Driver"]):
                 rigs[target_rig]["Driver"] = person
                 placed = True
                 break
-        # Pass 2: Fill 3rd seat (Firefighter) if all in-service Crash trucks already have 2 personnel
+        # Pass 2: Fill 3rd seat (Firefighter) if all in-service Crash trucks already have 2 personnel (or Driver is restricted)
         if not placed:
             for target_rig in in_service_crashes:
                 if is_empty(rigs[target_rig].get("Firefighter", "")):
@@ -1269,42 +1334,43 @@ def apply_cross_staffing_and_watches(rigs, d_watches, oos_list_local):
     return rigs
 
 
-# --- SEAT RESTRICTION / REMEDIAL GROUNDING HELPERS ---
-def get_person_restriction(name_str):
+# --- PER-SEAT ELIGIBILITY & RESTRICTION HELPERS ---
+def get_person_blocked_seats(name_str):
     c_name = clean_display_name(name_str)
-    val = str(personnel_info.get(c_name, {}).get('Seat_Restriction', 'None') or 'None').strip()
-    return val if val in SEAT_RESTRICTION_OPTIONS else "None"
+    raw_val = personnel_info.get(c_name, {}).get('Seat_Restriction', 'None')
+    return parse_blocked_seats(raw_val)
 
 
-def can_fill_officer_seat(name_str):
-    """Returns True if the member has no active restriction prohibiting automatic Officer seat assignment."""
-    return get_person_restriction(name_str) == "None"
+def is_seat_allowed(name_str, rig, pos):
+    """Returns True if `name_str` is checked (eligible) for `(rig, pos)`."""
+    blocked = get_person_blocked_seats(name_str)
+    if not blocked:
+        return True
+    if str(rig).startswith("Crash") and pos == "Driver":
+        return "Crash | Driver" not in blocked
+    if rig == "Tanker" and pos == "Driver":
+        return "Tanker | Driver" not in blocked
+    return f"{rig} | {pos}" not in blocked
+
+
+def can_fill_officer_seat(name_str, rig=None, pos=None):
+    """Returns True if the member is eligible for the specific Officer seat `(rig, pos)`."""
+    if rig and pos:
+        return is_seat_allowed(name_str, rig, pos)
+    blocked = get_person_blocked_seats(name_str)
+    return not any(f"{r} | {p}" in blocked for r, p in officer_seats)
 
 
 def is_rotating_seat_allowed(name_str, rig, pos):
-    """
-    Evaluates whether `name_str` is permitted to be auto-assigned to `(rig, pos)` among the 6 rotating seats.
-    Grounded members are automatically directed to the backseats of E-221 and R-221 (while still cross-staffing Crash trucks).
-    """
-    rest = get_person_restriction(name_str)
-    if rest in ("None", "No Officer Seats (Driver, Backseat & ARO Allowed)"):
-        return True
-    if rest == "Grounded: Backseat Only (E-221 / R-221 FF Seats — Still Drives Crash)":
-        return (rig == "E-221" and pos in ("Firefighter 1", "Firefighter 2")) or (rig == "R-221" and pos == "Firefighter 1")
-    if rest == "Grounded: Backseat & ARO Only (No Officer / No Structural Driver)":
-        return pos != "Driver/Operator"
-    if rest == "No Engine Driver (R-221 Driver, Backseat & ARO Allowed)":
-        return not (rig == "E-221" and pos == "Driver/Operator")
-    if rest == "No Rescue Driver (E-221 Driver, Backseat & ARO Allowed)":
-        return not (rig == "R-221" and pos == "Driver/Operator")
-    return True
+    """Evaluates whether `name_str` is eligible to be auto-assigned to `(rig, pos)` among the rotating seats."""
+    return is_seat_allowed(name_str, rig, pos)
 
 
 def select_feasible_rotation_pool(cand_list, open_rot_seats):
     """
     Selects up to `len(open_rot_seats)` candidates from `cand_list` (preserving seniority order),
-    swapping in an unrestricted candidate from the remaining list if too many restricted candidates
-    would otherwise force a Driver/Operator seat violation when extra personnel (>9) are on duty.
+    swapping in a candidate from the remaining list if restricted seats in the initial pool
+    would otherwise force a seat-eligibility violation when extra personnel (>9) are on duty.
     """
     n_needed = len(open_rot_seats)
     if len(cand_list) <= n_needed:
@@ -1315,6 +1381,9 @@ def select_feasible_rotation_pool(cand_list, open_rot_seats):
     pool = cand_list[:n_needed]
     rem = cand_list[n_needed:]
 
+    def count_blocked_in_open(name_s):
+        return sum(1 for r, p in open_rot_seats if not is_rotating_seat_allowed(name_s, r, p))
+
     def has_zero_violation_assignment(sub_pool):
         for perm in itertools.permutations(sub_pool, len(open_rot_seats)):
             if all(is_rotating_seat_allowed(perm[i]["Name"], open_rot_seats[i][0], open_rot_seats[i][1]) for i in range(len(open_rot_seats))):
@@ -1323,18 +1392,18 @@ def select_feasible_rotation_pool(cand_list, open_rot_seats):
 
     if not has_zero_violation_assignment(pool) and rem:
         for r_idx, r_cand in enumerate(rem):
-            if get_person_restriction(r_cand["Name"]) == "None":
-                for p_idx in range(len(pool) - 1, -1, -1):
-                    if get_person_restriction(pool[p_idx]["Name"]) != "None":
-                        test_pool = pool.copy()
-                        test_pool[p_idx] = r_cand
-                        if has_zero_violation_assignment(test_pool):
-                            swapped_out = pool[p_idx]
-                            pool[p_idx] = r_cand
-                            rem[r_idx] = swapped_out
-                            break
-                if has_zero_violation_assignment(pool):
-                    break
+            r_blk = count_blocked_in_open(r_cand["Name"])
+            for p_idx in range(len(pool) - 1, -1, -1):
+                if count_blocked_in_open(pool[p_idx]["Name"]) > r_blk:
+                    test_pool = pool.copy()
+                    test_pool[p_idx] = r_cand
+                    if has_zero_violation_assignment(test_pool):
+                        swapped_out = pool[p_idx]
+                        pool[p_idx] = r_cand
+                        rem[r_idx] = swapped_out
+                        break
+            if has_zero_violation_assignment(pool):
+                break
 
     return pool, rem
 
@@ -1456,11 +1525,11 @@ def build_roster_assignment(am_c, pm_c, am_ov_local, pm_ov_local, stats_local, p
         elif locked_name in am_all_lookup:
             am_r[rig][pos] = am_all_lookup[locked_name]
 
-    # 2. AM Officers (honoring Seat Restrictions / Grounding)
+    # 2. AM Officers (honoring per-seat eligibility checkboxes)
     for rig, pos in officer_seats:
         if am_p and am_r[rig][pos] == "":
             chosen = None
-            eligible_off_am = [p for p in am_p if can_fill_officer_seat(p["Name"])]
+            eligible_off_am = [p for p in am_p if can_fill_officer_seat(p["Name"], rig, pos)]
             if rig == "CH-222":
                 cands = [p for p in eligible_off_am if p['Seniority'] <= 4]
                 if cands:
@@ -1483,7 +1552,7 @@ def build_roster_assignment(am_c, pm_c, am_ov_local, pm_ov_local, stats_local, p
                         chosen = cert_cands[0]
 
             if not chosen:
-                am_p.sort(key=lambda x: (not can_fill_officer_seat(x["Name"]), clean_display_name(x["Name"]) in partial_leaves_list, x["Seniority"]))
+                am_p.sort(key=lambda x: (not can_fill_officer_seat(x["Name"], rig, pos), clean_display_name(x["Name"]) in partial_leaves_list, x["Seniority"]))
                 if not am_p:
                     break
                 chosen = am_p[0]
@@ -1511,10 +1580,18 @@ def build_roster_assignment(am_c, pm_c, am_ov_local, pm_ov_local, stats_local, p
     }
     am_p = [p for p in am_p if clean_display_name(p["Name"]) not in locked_crash_am_clean]
 
-    # 4. AM Crash (extra personnel above 9; assign to in-service Crash trucks first)
+    # 4. AM Crash (extra personnel above 9; assign eligible Crash Drivers first, then place non-drivers into Crew Chief/FF)
     for rig, pos in crash_seats:
         if rig not in oos_list and am_p and am_r[rig][pos] == "":
-            am_r[rig][pos] = am_p.pop(0)["Name"]
+            elig_idx = next((i for i, p in enumerate(am_p) if is_seat_allowed(p["Name"], rig, pos)), None)
+            if elig_idx is not None:
+                am_r[rig][pos] = am_p.pop(elig_idx)["Name"]
+    for rig, _ in crash_seats:
+        if rig not in oos_list and am_p:
+            if am_r[rig]["Crew Chief"] == "":
+                am_r[rig]["Crew Chief"] = am_p.pop(0)["Name"]
+            elif am_r[rig].get("Firefighter", "") == "":
+                am_r[rig]["Firefighter"] = am_p.pop(0)["Name"]
     # If still extra personnel left over, place on any remaining crash_seats so OOS cascade can redistribute them
     for rig, pos in crash_seats:
         if am_p and am_r[rig][pos] == "":
@@ -1574,7 +1651,7 @@ def build_roster_assignment(am_c, pm_c, am_ov_local, pm_ov_local, stats_local, p
     for rig, pos in officer_seats:
         if pm_r[rig][pos] == "" and structural_pm_pool:
             chosen = None
-            eligible_off_pm = [p for p in structural_pm_pool if can_fill_officer_seat(p["Name"])]
+            eligible_off_pm = [p for p in structural_pm_pool if can_fill_officer_seat(p["Name"], rig, pos)]
             if rig == "CH-222":
                 cands = [p for p in eligible_off_pm if p['Seniority'] <= 4]
                 if cands:
@@ -1597,7 +1674,7 @@ def build_roster_assignment(am_c, pm_c, am_ov_local, pm_ov_local, stats_local, p
                         chosen = cert_cands[0]
 
             if not chosen:
-                structural_pm_pool.sort(key=lambda x: (not can_fill_officer_seat(x["Name"]), clean_display_name(x["Name"]) in partial_leaves_list, x["Seniority"]))
+                structural_pm_pool.sort(key=lambda x: (not can_fill_officer_seat(x["Name"], rig, pos), clean_display_name(x["Name"]) in partial_leaves_list, x["Seniority"]))
                 if not structural_pm_pool:
                     break
                 chosen = structural_pm_pool[0]
@@ -1625,7 +1702,15 @@ def build_roster_assignment(am_c, pm_c, am_ov_local, pm_ov_local, stats_local, p
 
     for rig, pos in crash_seats:
         if rig not in oos_list and pm_r[rig][pos] == "" and structural_pm_pool:
-            pm_r[rig][pos] = structural_pm_pool.pop(0)["Name"]
+            elig_idx = next((i for i, p in enumerate(structural_pm_pool) if is_seat_allowed(p["Name"], rig, pos)), None)
+            if elig_idx is not None:
+                pm_r[rig][pos] = structural_pm_pool.pop(elig_idx)["Name"]
+    for rig, _ in crash_seats:
+        if rig not in oos_list and structural_pm_pool:
+            if pm_r[rig]["Crew Chief"] == "":
+                pm_r[rig]["Crew Chief"] = structural_pm_pool.pop(0)["Name"]
+            elif pm_r[rig].get("Firefighter", "") == "":
+                pm_r[rig]["Firefighter"] = structural_pm_pool.pop(0)["Name"]
     for rig, pos in crash_seats:
         if pm_r[rig][pos] == "" and structural_pm_pool:
             pm_r[rig][pos] = structural_pm_pool.pop(0)["Name"]
@@ -2443,7 +2528,12 @@ if not roster_generation_error:
         am_roster["E-221"]["Station Captain"], pm_roster["E-221"]["Station Captain"],
         am_roster["ARO"]["0700-1200 (Float)"], pm_roster["ARO"]["0700-1200 (Float)"]
     }
-    eligible_aro_names = sorted([name for name in all_on_duty if name not in excluded_watches and name not in ["", "VACANT"]])
+    eligible_aro_names = sorted([
+        name for name in all_on_duty
+        if name not in excluded_watches
+        and name not in ["", "VACANT"]
+        and is_seat_allowed(name, "ARO", "0700-1200 (Float)")
+    ])
 else:
     eligible_aro_names = []
 
@@ -3439,65 +3529,66 @@ if selected_page == "📋 Daily Roster":
                             st.rerun()
 
         st.markdown("<br>", unsafe_allow_html=True)
-        st.markdown("##### ⚠️ Remedial / Seat Restrictions (Grounding)")
-        st.caption("Prevent personnel from automatically filling Officer or Structural Driver positions (e.g., during remedial training or decertification). Grounded members are automatically placed in the backseats of `E-221` and `R-221` while still cross-staffing and driving Crash trucks.")
+        st.markdown("##### ⚠️ Seat Eligibility & Restrictions")
+        st.caption("Select any firefighter to customize which seat assignments they are eligible for (including ARO, Officer seats, Structural Drivers, Backseats, Crash Trucks, and Tanker). **Checked = Eligible, Unchecked = Ineligible.**")
 
-        rest_col1, rest_col2 = st.columns([1, 1])
+        rest_col1, rest_col2 = st.columns([1.2, 1])
         with rest_col1:
-            with st.form("quick_seat_restriction_form", clear_on_submit=False):
-                # Default list prioritizes on-duty personnel first, then all other personnel
-                rest_candidates = on_duty_dropdown_list + [n for n in all_names if n not in on_duty_dropdown_list]
-                r_person = st.selectbox("Select Firefighter", rest_candidates, key="rest_p_sel")
-                r_level = st.selectbox(
-                    "Seat Assignment Status / Restriction",
-                    options=SEAT_RESTRICTION_OPTIONS,
-                    format_func=lambda x: SEAT_RESTRICTION_LABELS.get(x, x),
-                    index=1,
-                    key="rest_lvl_sel"
-                )
+            # Keep firefighter selector outside the form so switching members immediately loads their current checkboxes
+            rest_candidates = on_duty_dropdown_list + [n for n in all_names if n not in on_duty_dropdown_list]
+            r_person = st.selectbox("Select Firefighter", rest_candidates, key="rest_p_sel")
+            curr_p_blocked = get_person_blocked_seats(r_person)
+            curr_p_note = str(personnel_info.get(r_person, {}).get('Restriction_Note', '') or '').strip()
+
+            with st.form(f"quick_seat_restriction_form_{r_person}", clear_on_submit=False):
+                new_blocked_set = render_seat_eligibility_checkboxes(f"qr_elig_{r_person}", curr_p_blocked)
                 r_note = st.text_input(
                     "Reason / Supervisor Note (Optional)",
-                    placeholder="e.g., Remedial driver training — cleared Crash trucks only",
-                    key="rest_note_in"
+                    value=curr_p_note,
+                    placeholder="e.g., New hire — backseat only until signed off, or remedial driver training",
+                    key=f"rest_note_in_{r_person}"
                 )
-                if st.form_submit_button("Save Seat Restriction", type="primary", use_container_width=True):
+                if st.form_submit_button("💾 Save Seat Eligibility", type="primary", use_container_width=True):
+                    encoded_rest = encode_blocked_seats(new_blocked_set)
+                    summary_rest = format_restriction_summary(encoded_rest)
+                    clean_note = r_note.strip() if encoded_rest != "None" else ""
                     conn = get_db_connection()
                     try:
                         c = conn.cursor()
-                        clean_note = r_note.strip() if r_level != "None" else ""
                         c.execute(
                             "UPDATE Personnel SET Seat_Restriction = %s, Restriction_Note = %s WHERE Name = %s",
-                            (r_level, clean_note, r_person)
+                            (encoded_rest, clean_note, r_person)
                         )
-                        action_lbl = "Seat Restriction Cleared" if r_level == "None" else "Seat Restriction Applied"
+                        action_lbl = "Seat Restriction Cleared" if encoded_rest == "None" else "Seat Eligibility Updated"
                         log_audit_event(
                             c,
                             action_lbl,
                             target_date_str,
-                            f"{r_person}: {r_level}" + (f" (Note: {clean_note})" if clean_note else "")
+                            f"{r_person}: {summary_rest}" + (f" (Note: {clean_note})" if clean_note else "")
                         )
                         conn.commit()
                     finally:
                         conn.close()
-                    st.success(f"Updated seat status for {r_person}!")
+                    st.success(f"Updated seat eligibility for {r_person}!")
                     time.sleep(0.8)
                     st.rerun()
 
         with rest_col2:
-            restricted_df = all_personnel_df[all_personnel_df['seat_restriction'] != 'None'].sort_values(by=['shift', 'seniority'])
+            restricted_df = all_personnel_df[all_personnel_df['seat_restriction'].apply(lambda v: len(parse_blocked_seats(v)) > 0)].sort_values(by=['shift', 'seniority'])
             if restricted_df.empty:
-                st.info("No personnel currently have active seat restrictions / grounding.")
+                st.info("No personnel currently have active seat restrictions — everyone is eligible for all seats.")
             else:
                 for _, rp in restricted_df.iterrows():
                     with st.container(border=True):
-                        rc1, rc2 = st.columns([4, 1.3])
+                        rc1, rc2 = st.columns([4, 1.35])
                         on_duty_tag = " 🟢 *(On-Duty Today)*" if rp['name'] in on_duty_dropdown_list else f" *({rp['shift']}-Shift)*"
                         note_line = f"  \n📝 *{rp['restriction_note']}*" if str(rp.get('restriction_note', '') or '').strip() else ""
+                        rest_disp = format_restriction_summary(rp['seat_restriction'])
                         rc1.markdown(
                             f"⚠️ **{rp['name']}**{on_duty_tag}  \n"
-                            f"`{rp['seat_restriction']}`{note_line}"
+                            f"`{rest_disp}`{note_line}"
                         )
-                        if rc2.button("✅ Restore", key=f"clr_rest_{rp['name']}", use_container_width=True, help="Clear restriction and restore to normal rotation"):
+                        if rc2.button("✅ All Eligible", key=f"clr_rest_{rp['name']}", use_container_width=True, help="Check all seats and restore to normal rotation"):
                             conn = get_db_connection()
                             try:
                                 c = conn.cursor()
@@ -3505,7 +3596,7 @@ if selected_page == "📋 Daily Roster":
                                     "UPDATE Personnel SET Seat_Restriction = 'None', Restriction_Note = '' WHERE Name = %s",
                                     (rp['name'],)
                                 )
-                                log_audit_event(c, "Seat Restriction Cleared", target_date_str, f"Restored {rp['name']} to normal rotation")
+                                log_audit_event(c, "Seat Restriction Cleared", target_date_str, f"Restored {rp['name']} to all seats eligible")
                                 conn.commit()
                             finally:
                                 conn.close()
@@ -4457,6 +4548,8 @@ elif selected_page == "✍️ Data Entry" and is_admin:
                 tag = f"➔ {pt['new_shift']} ({pt['effective_date']})"
                 pending_tr_map[pt_n] = (pending_tr_map[pt_n] + ", " + tag) if pt_n in pending_tr_map else tag
         display_df['pending_transfer'] = display_df['name'].map(pending_tr_map).fillna('')
+        if 'seat_restriction' in display_df.columns:
+            display_df['seat_restriction'] = display_df['seat_restriction'].apply(format_restriction_summary)
         display_cols = [
             'seniority', 'name', 'shift', 'pending_transfer', 'start_date', 'schedule', 'admin_24h_day',
             'seat_restriction', 'restriction_note',
@@ -4587,13 +4680,8 @@ elif selected_page == "✍️ Data Entry" and is_admin:
                 st.markdown("<br>", unsafe_allow_html=True)
                 a_core = st.checkbox("Counts Towards Minimum Manning (Core)", value=False, help="Uncheck this for recruits or non-riding Admin so they do not count towards the 9-person minimum.")
                 a_staffs = st.checkbox("Eligible to Staff Apparatus / Trucks", value=True, help="Uncheck this for personnel (such as the Fire Chief) who are on the roster and can hold an Admin PIN, but never staff apparatus.")
-                a_seat_rest = st.selectbox(
-                    "Seat Restriction / Remedial Grounding",
-                    options=SEAT_RESTRICTION_OPTIONS,
-                    format_func=lambda x: SEAT_RESTRICTION_LABELS.get(x, x),
-                    index=0
-                )
-                a_rest_note = st.text_input("Restriction / Remedial Note (Optional)", placeholder="e.g., Remedial driver training")
+                a_blocked_seats = render_seat_eligibility_checkboxes("add_elig", set())
+                a_rest_note = st.text_input("Restriction / Eligibility Note (Optional)", placeholder="e.g., New hire — backseat only until signed off")
 
                 st.markdown("**Certifications**")
                 c1, c2, c3, c4 = st.columns(4)
@@ -4644,7 +4732,7 @@ elif selected_page == "✍️ Data Entry" and is_admin:
                                     a_inst, a_inst2, a_inst3,
                                     a_emr, a_emt, a_med,
                                     a_hire.strftime("%Y-%m-%d"), int(a_tie), a_admin_day, a_staffs,
-                                    a_seat_rest, a_rest_note.strip(), final_start_str
+                                    encode_blocked_seats(a_blocked_seats), (a_rest_note.strip() if a_blocked_seats else ""), final_start_str
                                 )
                             )
                             start_note = f", Start Date: {final_start_str}" if final_start_str else ""
@@ -4727,17 +4815,10 @@ elif selected_page == "✍️ Data Entry" and is_admin:
                     st.markdown("<br>", unsafe_allow_html=True)
                     e_core = st.checkbox("Counts Towards Minimum Manning (Core)", value=bool(target_data.get('core_manning', True)))
                     e_staffs = st.checkbox("Eligible to Staff Apparatus / Trucks", value=bool(target_data.get('staffs_trucks', True)), help="Uncheck this for personnel (such as the Fire Chief) who never staff apparatus.")
-                    curr_seat_rest = str(target_data.get('seat_restriction', 'None') or 'None').strip()
-                    if curr_seat_rest not in SEAT_RESTRICTION_OPTIONS:
-                        curr_seat_rest = "None"
+                    curr_blocked_edit = parse_blocked_seats(target_data.get('seat_restriction', 'None'))
                     curr_rest_note = str(target_data.get('restriction_note', '') or '').strip()
-                    e_seat_rest = st.selectbox(
-                        "Seat Restriction / Remedial Grounding",
-                        options=SEAT_RESTRICTION_OPTIONS,
-                        format_func=lambda x: SEAT_RESTRICTION_LABELS.get(x, x),
-                        index=SEAT_RESTRICTION_OPTIONS.index(curr_seat_rest)
-                    )
-                    e_rest_note = st.text_input("Restriction / Remedial Note (Optional)", value=curr_rest_note, placeholder="e.g., Remedial driver training")
+                    e_blocked_seats = render_seat_eligibility_checkboxes(f"ed_elig_{edit_target}", curr_blocked_edit)
+                    e_rest_note = st.text_input("Restriction / Eligibility Note (Optional)", value=curr_rest_note, placeholder="e.g., Remedial driver training", key=f"ed_rnote_{edit_target}")
 
                     st.markdown("**Certifications**")
                     c1, c2, c3, c4 = st.columns(4)
@@ -4784,7 +4865,7 @@ elif selected_page == "✍️ Data Entry" and is_admin:
                                     e_inst, e_inst2, e_inst3,
                                     e_emr, e_emt, e_med,
                                     e_admin_day, e_staffs,
-                                    e_seat_rest, e_rest_note.strip() if e_seat_rest != "None" else "",
+                                    encode_blocked_seats(e_blocked_seats), e_rest_note.strip() if e_blocked_seats else "",
                                     final_e_start_str,
                                     edit_target
                                 )
