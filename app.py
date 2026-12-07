@@ -1,3 +1,4 @@
+# Rickenbacker Fire Department Management (v17)
 import streamlit as st
 import psycopg2
 import pandas as pd
@@ -1124,21 +1125,104 @@ def get_active_personnel_df_for_date(check_dt, shift_letter):
         return all_personnel_df.iloc[0:0].copy()
     return pd.DataFrame(rows)
 
-def build_override_maps(ov_df_local):
+def normalize_time_token(raw_t):
+    """Normalizes user time input into 'AUTO' or a 4-digit HHMM string (e.g., '1500', '0400')."""
+    val = str(raw_t or "").strip()
+    if not val or val.upper() == "AUTO":
+        return "AUTO"
+    digits = "".join(ch for ch in val if ch.isdigit())
+    if len(digits) == 3:
+        digits = "0" + digits
+    if len(digits) == 4:
+        hh, mm = int(digits[:2]), int(digits[2:])
+        if 0 <= hh <= 23 and 0 <= mm <= 59:
+            return f"{hh:02d}{mm:02d}"
+    return "AUTO"
+
+
+def format_override_period_badge(per_raw):
+    """Formats a Manual_Overrides.Period string into a clean human-readable badge."""
+    per = str(per_raw or "FULL").strip().upper()
+    if per == "FULL":
+        return "Full Shift"
+    if per == "AM":
+        return "Start of Shift"
+    if per == "PM":
+        return "Relief Coverage"
+    if per.startswith("SEG:"):
+        parts = per.split(":")
+        idx_s = parts[1] if len(parts) > 1 else "1"
+        t_tok = parts[2] if len(parts) > 2 else "AUTO"
+        if idx_s == "1":
+            return "1st Coverage (0700)"
+        t_disp = "Auto Time" if t_tok == "AUTO" else t_tok
+        return f"Coverage #{idx_s} ({t_disp})"
+    return per
+
+
+def build_override_maps(ov_df_local, return_segments=False):
+    """
+    Parses Manual_Overrides rows into:
+      - am_map: {seat: first_slot_person}
+      - pm_map: {seat: last_slot_person}
+      - seat_segments_map (when return_segments=True): {seat: [(seq_int, name_str, time_token), ...]}
+    Supports 'FULL', legacy 'AM'/'PM', and multi-person 'SEG:<idx>:<time_or_auto>' entries.
+    """
     am_map = {}
     pm_map = {}
+    raw_seg_lists = {}
+    legacy_am = {}
+    legacy_pm = {}
+
     if ov_df_local is not None and not ov_df_local.empty:
         for _, ov_row in ov_df_local.iterrows():
-            s = ov_row['seat']
-            n = ov_row['name']
-            per = str(ov_row.get('period') or 'FULL').upper()
-            if per in ['FULL', 'AM']:
+            s = str(ov_row['seat'])
+            n = str(ov_row['name'])
+            per = str(ov_row.get('period') or 'FULL').strip().upper()
+            if per.startswith("SEG:"):
+                parts = per.split(":")
+                try:
+                    seq_num = int(parts[1])
+                except Exception:
+                    seq_num = 1
+                t_tok = normalize_time_token(parts[2]) if len(parts) > 2 else ("0700" if seq_num == 1 else "AUTO")
+                raw_seg_lists.setdefault(s, []).append((seq_num, n, t_tok))
+            elif per == "FULL":
                 am_map[s] = n
-            if per in ['FULL', 'PM']:
                 pm_map[s] = n
+                raw_seg_lists[s] = [(1, n, "0700")]
+            elif per == "AM":
+                am_map[s] = n
+                legacy_am[s] = n
+            elif per == "PM":
+                pm_map[s] = n
+                legacy_pm[s] = n
+
+    # Convert any legacy AM/PM pairs into normalized segment lists
+    for s in set(legacy_am.keys()).union(legacy_pm.keys()):
+        if s in raw_seg_lists:
+            continue
+        a_n = legacy_am.get(s, "-- Auto --")
+        p_n = legacy_pm.get(s, "-- Auto --")
+        raw_seg_lists[s] = [(1, a_n, "0700"), (2, p_n, "AUTO")]
+
+    seat_segments_map = {}
+    for s, seg_items in raw_seg_lists.items():
+        seg_items.sort(key=lambda x: x[0])
+        seat_segments_map[s] = seg_items
+        first_n = seg_items[0][1]
+        last_n = seg_items[-1][1]
+        if first_n and first_n != "-- Auto --":
+            am_map[s] = first_n
+        if last_n and last_n != "-- Auto --":
+            pm_map[s] = last_n
+
+    if return_segments:
+        return am_map, pm_map, seat_segments_map
     return am_map, pm_map
 
-seat_to_override_am, seat_to_override_pm = build_override_maps(overrides_df)
+
+seat_to_override_am, seat_to_override_pm, seat_to_override_segments = build_override_maps(overrides_df, return_segments=True)
 
 stat_lookup = {}
 if not stats_df.empty:
@@ -1495,11 +1579,25 @@ def assign_optimal_rotating_seats(candidates_pool, open_seats_list, stats_local)
 
 
 # --- CENTRALIZED ROSTER ASSIGNMENT ENGINE ---
-def build_roster_assignment(am_c, pm_c, am_ov_local, pm_ov_local, stats_local, partial_leaves_list):
+def build_roster_assignment(am_c, pm_c, am_ov_local, pm_ov_local, stats_local, partial_leaves_list, seat_segs_local=None):
     am_r = get_empty_rigs()
     pm_r = get_empty_rigs()
     am_p = am_c.copy()
     am_all_lookup = {clean_display_name(p["Name"]): p["Name"] for p in am_c}
+
+    # Identify any middle-segment relief personnel (e.g. Mefford in Lambert >> Mefford (1500) >> Bissett (0400))
+    # and any seats whose PM slot was explicitly left '-- Auto --' so Slot 1 does not auto-carry over into PM.
+    mid_seg_primary_clean = set()
+    no_pm_carryover_seats = set()
+    if seat_segs_local:
+        for s_key, segs in seat_segs_local.items():
+            if len(segs) >= 2 and segs[-1][1] == "-- Auto --":
+                no_pm_carryover_seats.add(s_key)
+            if len(segs) >= 3 and s_key in all_seats_list and not is_cross_staff_seat(s_key):
+                for _, mid_n, _ in segs[1:-1]:
+                    c_mid = clean_display_name(mid_n)
+                    if c_mid and c_mid not in ("-- Auto --", "VACANT"):
+                        mid_seg_primary_clean.add(c_mid)
 
     # 1a. AM Primary Overrides (CH-222, E-221, R-221, ARO) — consumes person from primary pool
     for seat_name, locked_name in am_ov_local.items():
@@ -1601,6 +1699,9 @@ def build_roster_assignment(am_c, pm_c, am_ov_local, pm_ov_local, stats_local, p
     pm_names = {p["Name"]: p for p in pm_c}
     pm_all_lookup = {clean_display_name(p["Name"]): p["Name"] for p in pm_c}
     assigned_pm_names = set()
+    for pm_full_n in pm_names:
+        if clean_display_name(pm_full_n) in mid_seg_primary_clean:
+            assigned_pm_names.add(pm_full_n)
 
     # PM Primary Overrides
     for seat_name, locked_name in pm_ov_local.items():
@@ -1632,6 +1733,8 @@ def build_roster_assignment(am_c, pm_c, am_ov_local, pm_ov_local, stats_local, p
         if rig in CROSS_STAFF_RIGS or rig in temp_rigs:
             continue
         for pos, am_name in seats.items():
+            if f"{rig} | {pos}" in no_pm_carryover_seats:
+                continue
             if am_name not in ["", "VACANT"] and pm_r[rig][pos] == "":
                 if am_name in pm_names and am_name not in assigned_pm_names:
                     pm_r[rig][pos] = am_name
@@ -1886,7 +1989,7 @@ if any_leave_names_today:
                     keep_watch_ids.append(w_row['id'])
             aro_watch_df = aro_watch_df[aro_watch_df['id'].isin(keep_watch_ids)].copy()
             db_watches = dict(zip(aro_watch_df['watch_period'], aro_watch_df['name'])) if not aro_watch_df.empty else {}
-        seat_to_override_am, seat_to_override_pm = build_override_maps(overrides_df)
+        seat_to_override_am, seat_to_override_pm, seat_to_override_segments = build_override_maps(overrides_df, return_segments=True)
 
 # Defensive filter: ensure no lock ever applies to someone who is on leave or traded off for that period
 seat_to_override_am = {
@@ -1897,6 +2000,17 @@ seat_to_override_pm = {
     s: n for s, n in seat_to_override_pm.items()
     if n == "VACANT" or (clean_display_name(n) not in leaves_pm and clean_display_name(n) not in trades_pm_off)
 }
+full_day_absent_today = (leaves_am.intersection(leaves_pm)).union(trades_am_off.intersection(trades_pm_off))
+filtered_segments_today = {}
+for s_key, segs in seat_to_override_segments.items():
+    kept = []
+    for seq_i, seg_n, seg_t in segs:
+        c_sn = clean_display_name(seg_n)
+        if c_sn in ("-- Auto --", "VACANT") or c_sn not in full_day_absent_today:
+            kept.append((seq_i, seg_n, seg_t))
+    if kept:
+        filtered_segments_today[s_key] = kept
+seat_to_override_segments = filtered_segments_today
 
 # Also include any Admin personnel (e.g., Garver, McNamara) who were manually locked into a seat or manually added to today's crew even when manning >= 9
 # Strictly exclude anyone who is on leave or traded off during that block!
@@ -2000,7 +2114,7 @@ def simulate_single_date_roster(sim_dt, running_stats):
     ov_df = all_overrides_df[all_overrides_df['target_date'] == sim_str] if not all_overrides_df.empty else pd.DataFrame()
     w_df = all_aro_watch_df[all_aro_watch_df['target_date'] == sim_str] if not all_aro_watch_df.empty else pd.DataFrame()
 
-    sim_ov_am, sim_ov_pm = build_override_maps(ov_df)
+    sim_ov_am, sim_ov_pm, sim_ov_segs = build_override_maps(ov_df, return_segments=True)
     sim_w_dict = dict(zip(w_df['watch_period'], w_df['name'])) if not w_df.empty else {}
 
     sim_pdf = get_active_personnel_df_for_date(sim_dt, sim_shift)
@@ -2151,7 +2265,7 @@ def simulate_single_date_roster(sim_dt, running_stats):
     s_am_c.sort(key=lambda x: x["Seniority"])
     s_pm_c.sort(key=lambda x: x["Seniority"])
 
-    s_am_r_raw, s_pm_r_raw = build_roster_assignment(s_am_c, s_pm_c, sim_ov_am, sim_ov_pm, running_stats, s_p_leaves)
+    s_am_r_raw, s_pm_r_raw = build_roster_assignment(s_am_c, s_pm_c, sim_ov_am, sim_ov_pm, running_stats, s_p_leaves, sim_ov_segs)
     s_am_r = apply_cross_staffing_and_watches(s_am_r_raw, sim_w_dict, oos_list)
     s_pm_r = apply_cross_staffing_and_watches(s_pm_r_raw, sim_w_dict, oos_list)
 
@@ -2167,29 +2281,17 @@ def simulate_single_date_roster(sim_dt, running_stats):
             if rig == "Tanker":
                 continue
 
-            if am_name and am_name == pm_name:
-                clean_name = clean_display_name(am_name)
-                if clean_name != "VACANT":
-                    records.append((sim_str, clean_name, seat_name, 24.0))
-                    if clean_name not in running_stats:
-                        running_stats[clean_name] = {}
-                    running_stats[clean_name][seat_name] = running_stats[clean_name].get(seat_name, 0.0) + 24.0
-            else:
-                t_time = get_transition_time_for_date_sim(am_name, pm_name, sim_str, o_df, t_df, l_df)
-                am_hrs = time_to_shift_hr(t_time)
-                pm_hrs = 24.0 - am_hrs
-                if am_name and am_name != "VACANT":
-                    clean_am = clean_display_name(am_name)
-                    records.append((sim_str, clean_am, seat_name, round(am_hrs, 1)))
-                    if clean_am not in running_stats:
-                        running_stats[clean_am] = {}
-                    running_stats[clean_am][seat_name] = running_stats[clean_am].get(seat_name, 0.0) + round(am_hrs, 1)
-                if pm_name and pm_name != "VACANT":
-                    clean_pm = clean_display_name(pm_name)
-                    records.append((sim_str, clean_pm, seat_name, round(pm_hrs, 1)))
-                    if clean_pm not in running_stats:
-                        running_stats[clean_pm] = {}
-                    running_stats[clean_pm][seat_name] = running_stats[clean_pm].get(seat_name, 0.0) + round(pm_hrs, 1)
+            seg_chain = resolve_seat_chain_for_date(rig, pos, s_am_r, s_pm_r, sim_ov_segs, sim_str, o_df, t_df, l_df)
+            for idx_seg, (seg_person, seg_start_str) in enumerate(seg_chain):
+                s_hr_start = 0.0 if idx_seg == 0 else time_to_shift_hr(seg_start_str)
+                s_hr_end = 24.0 if idx_seg == len(seg_chain) - 1 else time_to_shift_hr(seg_chain[idx_seg + 1][1])
+                seg_hrs = round(max(0.0, s_hr_end - s_hr_start), 1)
+                clean_seg_p = clean_display_name(seg_person)
+                if clean_seg_p and clean_seg_p != "VACANT" and seg_hrs > 0:
+                    records.append((sim_str, clean_seg_p, seat_name, seg_hrs))
+                    if clean_seg_p not in running_stats:
+                        running_stats[clean_seg_p] = {}
+                    running_stats[clean_seg_p][seat_name] = running_stats[clean_seg_p].get(seat_name, 0.0) + seg_hrs
 
     am_float = s_am_r["ARO"]["0700-1200 (Float)"]
     if am_float and am_float != "VACANT":
@@ -2290,7 +2392,7 @@ elif target_date < station_today:
 
 roster_generation_error = False
 try:
-    am_rigs_raw, pm_rigs_raw = build_roster_assignment(am_crew, pm_crew, seat_to_override_am, seat_to_override_pm, effective_stat_lookup, partial_leaves)
+    am_rigs_raw, pm_rigs_raw = build_roster_assignment(am_crew, pm_crew, seat_to_override_am, seat_to_override_pm, effective_stat_lookup, partial_leaves, seat_to_override_segments)
     am_roster = apply_cross_staffing_and_watches(am_rigs_raw, db_watches, oos_list)
     pm_roster = apply_cross_staffing_and_watches(pm_rigs_raw, db_watches, oos_list)
 except IndexError:
@@ -2538,55 +2640,188 @@ else:
     eligible_aro_names = []
 
 
-def get_transition_time_for_date(am_full, pm_full, date_str_local, ot_df_local, trades_df_local, leave_df_local):
+def _fmt_hhmm(raw_t):
+    t = str(raw_t or "").replace(":", "").strip()
+    if len(t) == 3:
+        t = "0" + t
+    return t
+
+
+def get_transition_time_for_date(am_full, pm_full, date_str_local, ot_df_local, trades_df_local, leave_df_local, min_shift_hr=0.0):
+    """
+    Automatically detects the handoff time when `pm_full` relieves `am_full` on `date_str_local`,
+    inspecting OT start/end times, partial Leave start/end times, and Shift Trade start/end times.
+    When `min_shift_hr > 0` (e.g., 3rd coverage person relieving the 2nd coverage person), prioritizes
+    transitions chronologically after `min_shift_hr`.
+    """
     am_n = clean_display_name(am_full) if am_full else ""
     pm_n = clean_display_name(pm_full) if pm_full else ""
 
-    t_time = "1500"
+    candidates = []
+
     if pm_n and pm_n != "VACANT":
         if not ot_df_local.empty:
             for _, r in ot_df_local[ot_df_local['name'] == pm_n].iterrows():
-                if str(r['start_time']).replace(":", "").strip() != "0700":
-                    t_time = r['start_time']
+                st_str = _fmt_hhmm(r['start_time'])
+                if st_str and st_str != "0700":
+                    candidates.append((1, st_str))
         if not trades_df_local.empty:
             cond = (
                 ((trades_df_local['date_1'] == date_str_local) & (trades_df_local['name_2'] == pm_n)) |
                 ((trades_df_local['date_2'] == date_str_local) & (trades_df_local['name_1'] == pm_n))
             )
             for _, r in trades_df_local[cond].iterrows():
-                if str(r['start_time']).replace(":", "").strip() != "0700":
-                    t_time = r['start_time']
+                st_str = _fmt_hhmm(r['start_time'])
+                if st_str and st_str != "0700":
+                    candidates.append((1, st_str))
         if not leave_df_local.empty:
             for _, r in leave_df_local[leave_df_local['name'] == pm_n].iterrows():
-                if str(r['start_time']).replace(":", "").strip() == "0700" and float(r['total_hours']) < 24:
-                    t_time = r['end_time']
+                if _fmt_hhmm(r['start_time']) == "0700" and float(r['total_hours']) < 24:
+                    et_str = _fmt_hhmm(r['end_time'])
+                    if et_str and et_str != "0700":
+                        candidates.append((2, et_str))
 
     if am_n and am_n != "VACANT":
         if not leave_df_local.empty:
             for _, r in leave_df_local[leave_df_local['name'] == am_n].iterrows():
-                if str(r['start_time']).replace(":", "").strip() != "0700":
-                    t_time = r['start_time']
+                st_str = _fmt_hhmm(r['start_time'])
+                if st_str and st_str != "0700":
+                    candidates.append((1, st_str))
         if not trades_df_local.empty:
-            cond = (
+            cond_off = (
                 ((trades_df_local['date_1'] == date_str_local) & (trades_df_local['name_1'] == am_n)) |
                 ((trades_df_local['date_2'] == date_str_local) & (trades_df_local['name_2'] == am_n))
             )
-            for _, r in trades_df_local[cond].iterrows():
-                if str(r['start_time']).replace(":", "").strip() != "0700":
-                    t_time = r['start_time']
+            for _, r in trades_df_local[cond_off].iterrows():
+                st_str = _fmt_hhmm(r['start_time'])
+                if st_str and st_str != "0700":
+                    candidates.append((1, st_str))
+            cond_wrk = (
+                ((trades_df_local['date_1'] == date_str_local) & (trades_df_local['name_2'] == am_n)) |
+                ((trades_df_local['date_2'] == date_str_local) & (trades_df_local['name_1'] == am_n))
+            )
+            for _, r in trades_df_local[cond_wrk].iterrows():
+                et_str = _fmt_hhmm(r['end_time'])
+                if et_str and et_str != "0700" and float(r['total_hours']) < 24:
+                    candidates.append((1, et_str))
         if not ot_df_local.empty:
             for _, r in ot_df_local[ot_df_local['name'] == am_n].iterrows():
-                if str(r['end_time']).replace(":", "").strip() != "0700" and float(r['total_hours']) < 24:
-                    t_time = r['end_time']
+                et_str = _fmt_hhmm(r['end_time'])
+                if et_str and et_str != "0700" and float(r['total_hours']) < 24:
+                    candidates.append((1, et_str))
 
-    t_time = str(t_time).replace(":", "").strip()
-    if len(t_time) == 3:
-        t_time = "0" + t_time
-    return t_time
+    if candidates:
+        # Prefer candidates strictly after min_shift_hr; among those, highest priority then earliest shift time
+        after_cands = [c for c in candidates if time_to_shift_hr(c[1]) > min_shift_hr + 0.01]
+        chosen_pool = after_cands if after_cands else candidates
+        chosen_pool.sort(key=lambda x: (x[0], time_to_shift_hr(x[1])))
+        return chosen_pool[0][1]
+
+    return "1500" if min_shift_hr < 8.0 else "2300"
 
 
-def get_transition_time(am_full, pm_full):
-    return get_transition_time_for_date(am_full, pm_full, target_date_str, ot_df, all_trades_df, leave_df)
+def get_transition_time(am_full, pm_full, min_shift_hr=0.0):
+    return get_transition_time_for_date(am_full, pm_full, target_date_str, ot_df, all_trades_df, leave_df, min_shift_hr=min_shift_hr)
+
+
+def format_member_display_for_date(raw_name, date_str_local, ot_df_local, trades_df_local):
+    """Ensures a member name includes their (OT), (Guard), or (Trade) badge if applicable on that date."""
+    if not raw_name or raw_name == "VACANT":
+        return "VACANT"
+    if "(" in str(raw_name):
+        return str(raw_name)
+    c_name = clean_display_name(raw_name)
+    if not ot_df_local.empty:
+        m_ot = ot_df_local[ot_df_local['name'] == c_name]
+        if not m_ot.empty:
+            ot_t = str(m_ot.iloc[0].get('ot_type', ''))
+            sfx = "Guard" if "Guard" in ot_t else "OT"
+            return f"{c_name} ({sfx})"
+    if not trades_df_local.empty:
+        cond = (
+            ((trades_df_local['date_1'] == date_str_local) & (trades_df_local['name_2'] == c_name)) |
+            ((trades_df_local['date_2'] == date_str_local) & (trades_df_local['name_1'] == c_name))
+        )
+        if not trades_df_local[cond].empty:
+            return f"{c_name} (Trade)"
+    return c_name
+
+
+def resolve_seat_chain_for_date(rig, pos, am_r_local, pm_r_local, segs_map_local, date_str_local, ot_df_local, trades_df_local, leave_df_local):
+    """
+    Returns an ordered list of `(display_name, start_time_hhmm)` tuples covering `(rig, pos)` across the 24h shift.
+    Supports 1, 2, 3, or 4+ people (e.g., [('Lambert', '0700'), ('Mefford (OT)', '1500'), ('Bissett (OT)', '0400')]).
+    """
+    raw_am = am_r_local.get(rig, {}).get(pos, "")
+    raw_pm = pm_r_local.get(rig, {}).get(pos, "")
+    am_n = raw_am if raw_am else "VACANT"
+    pm_n = raw_pm if raw_pm else "VACANT"
+
+    if rig == "ARO" and pos != "0700-1200 (Float)":
+        return [(am_n, "0700")]
+
+    seat_key = f"{rig} | {pos}"
+    raw_segs = segs_map_local.get(seat_key) if segs_map_local else None
+
+    if raw_segs and len(raw_segs) >= 2:
+        resolved_slots = []
+        n_slots = len(raw_segs)
+        for idx_s, (_, slot_name, t_tok) in enumerate(raw_segs):
+            if slot_name == "-- Auto --":
+                if idx_s == 0:
+                    disp_n = am_n
+                elif idx_s == n_slots - 1:
+                    disp_n = pm_n
+                else:
+                    disp_n = pm_n if pm_n != "VACANT" else am_n
+            else:
+                disp_n = format_member_display_for_date(slot_name, date_str_local, ot_df_local, trades_df_local)
+            if not disp_n:
+                disp_n = "VACANT"
+            resolved_slots.append((disp_n, t_tok))
+
+        # Collapse consecutive duplicate names while keeping the earliest start time
+        collapsed = []
+        for disp_n, t_tok in resolved_slots:
+            if collapsed and collapsed[-1][0] == disp_n:
+                continue
+            collapsed.append((disp_n, t_tok))
+
+        chain = [(collapsed[0][0], "0700")]
+        prev_shift_hr = 0.0
+        for idx_c in range(1, len(collapsed)):
+            curr_disp, t_tok = collapsed[idx_c]
+            prev_disp = chain[-1][0]
+            if t_tok and t_tok != "AUTO":
+                sw_t = _fmt_hhmm(t_tok)
+            else:
+                sw_t = get_transition_time_for_date(
+                    prev_disp, curr_disp, date_str_local,
+                    ot_df_local, trades_df_local, leave_df_local,
+                    min_shift_hr=prev_shift_hr
+                )
+            chain.append((curr_disp, sw_t))
+            prev_shift_hr = time_to_shift_hr(sw_t)
+        return chain
+
+    if am_n == pm_n:
+        return [(am_n, "0700")]
+
+    sw_t = get_transition_time_for_date(am_n, pm_n, date_str_local, ot_df_local, trades_df_local, leave_df_local, min_shift_hr=0.0)
+    return [(am_n, "0700"), (pm_n, sw_t)]
+
+
+def format_seat_chain_text(chain, html_mode=False):
+    """Formats [(p1, '0700'), (p2, '1500'), (p3, '0400')] into 'p1 >> p2 (1500) >> p3 (0400)'."""
+    if not chain:
+        return "VACANT"
+    if len(chain) == 1:
+        return chain[0][0]
+    sep = " &raquo; " if html_mode else " >> "
+    parts = [chain[0][0]]
+    for p_name, t_str in chain[1:]:
+        parts.append(f"{p_name} ({t_str})")
+    return sep.join(parts)
 
 
 day_of_week = target_date.strftime("%A")
@@ -2737,8 +2972,7 @@ if roster_generation_error:
         for _, ov in overrides_df.iterrows():
             with st.container(border=True):
                 cols = st.columns([4, 1])
-                per_tag = ov.get('period', 'FULL')
-                per_disp = "Full Shift" if per_tag == "FULL" else ("0700-1500 (AM)" if per_tag == "AM" else "1500-0700 (PM)")
+                per_disp = format_override_period_badge(ov.get('period', 'FULL'))
                 cols[0].markdown(f"**{ov['name']}** ➡️ {ov['seat']} *({per_disp})*")
                 if cols[1].button("🗑 Delete to Unblock", key=f"err_del_ov_{ov['id']}", use_container_width=True, type="primary"):
                     conn = get_db_connection()
@@ -2821,18 +3055,16 @@ if selected_page == "📋 Daily Roster":
         for position in am_roster[rig_name]:
             raw_am = am_roster[rig_name][position]
             raw_pm = pm_roster[rig_name][position]
+            seat_key_chk = f"{rig_name} | {position}"
             if position == "Firefighter" and (rig_name.startswith("Crash") or rig_name in temp_rigs):
-                if raw_am in ["", "VACANT"] and raw_pm in ["", "VACANT"]:
+                if raw_am in ["", "VACANT"] and raw_pm in ["", "VACANT"] and seat_key_chk not in seat_to_override_segments:
                     continue
-            am_n = raw_am if raw_am else "VACANT"
-            pm_n = raw_pm if raw_pm else "VACANT"
-            if rig_name == "ARO" and position != "0700-1200 (Float)":
-                html += f"<div class='seat'><b>{position}:</b> <span>{am_n}</span></div>"
-            elif am_n == pm_n:
-                html += f"<div class='seat'><b>{position}:</b> <span>{am_n}</span></div>"
-            else:
-                sw_t = get_transition_time(am_n, pm_n)
-                html += f"<div class='seat'><b>{position}:</b> <span>{am_n} &raquo; {pm_n} ({sw_t})</span></div>"
+            chain = resolve_seat_chain_for_date(
+                rig_name, position, am_roster, pm_roster, seat_to_override_segments,
+                target_date_str, ot_df, all_trades_df, leave_df
+            )
+            chain_html = format_seat_chain_text(chain, html_mode=True)
+            html += f"<div class='seat'><b>{position}:</b> <span>{chain_html}</span></div>"
         html += "</div>"
         return html
 
@@ -3048,39 +3280,23 @@ if selected_page == "📋 Daily Roster":
             st.markdown(f"<h4 style='color: {color_map.get(box_type, '#0288d1')}; margin-top: 0; padding-bottom: 0;'>{rig_name}{badge}</h4>", unsafe_allow_html=True)
             for position in am_roster[rig_name]:
                 am_name, pm_name = am_roster[rig_name][position], pm_roster[rig_name][position]
-                seat_name_check = f"{rig_name} | {position}"
-                if position == "Firefighter" and (rig_name.startswith("Crash") or rig_name in temp_rigs):
-                    if am_name in ["", "VACANT"] and pm_name in ["", "VACANT"] and seat_name_check not in seat_to_override_am and seat_name_check not in seat_to_override_pm:
-                        continue
-                if am_name == "":
-                    am_name = "VACANT"
-                if pm_name == "":
-                    pm_name = "VACANT"
-
-                if rig_name == "ARO" and position != "0700-1200 (Float)":
-                    disp_text = f"**{position}:** {am_name}"
-                elif am_name == pm_name:
-                    disp_text = f"**{position}:** {am_name}"
-                else:
-                    swap_time = get_transition_time(am_name, pm_name)
-                    disp_text = f"**{position}:** {am_name}  >>  {pm_name} ({swap_time})"
-
                 seat_name = f"{rig_name} | {position}"
-                locked_am = seat_to_override_am.get(seat_name)
-                locked_pm = seat_to_override_pm.get(seat_name)
-                is_locked = (locked_am is not None) or (locked_pm is not None)
+                existing_segs = seat_to_override_segments.get(seat_name, [])
 
-                if locked_am is not None and locked_pm is not None:
-                    lock_prefix = "🔒 "
-                elif locked_am is not None:
-                    lock_prefix = "🔒(AM) "
-                elif locked_pm is not None:
-                    lock_prefix = "🔒(PM) "
-                else:
-                    lock_prefix = ""
+                if position == "Firefighter" and (rig_name.startswith("Crash") or rig_name in temp_rigs):
+                    if am_name in ["", "VACANT"] and pm_name in ["", "VACANT"] and not existing_segs:
+                        continue
 
+                chain = resolve_seat_chain_for_date(
+                    rig_name, position, am_roster, pm_roster, seat_to_override_segments,
+                    target_date_str, ot_df, all_trades_df, leave_df
+                )
+                chain_text = format_seat_chain_text(chain, html_mode=False)
+                disp_text = f"**{position}:** {chain_text}"
+
+                is_locked = len(existing_segs) > 0
                 if is_locked:
-                    disp_text = lock_prefix + disp_text
+                    disp_text = "🔒 " + disp_text
 
                 if rig_name == "ARO" and position != "0700-1200 (Float)":
                     st.markdown(disp_text)
@@ -3091,38 +3307,108 @@ if selected_page == "📋 Daily Roster":
                     c1.markdown(disp_text)
                     pop_icon = " 🔒 " if is_locked else " ⚙️ "
                     with c2.popover(pop_icon, use_container_width=True):
-                        options = ["-- Auto --", "VACANT"] + on_duty_dropdown_list
-                        for lb in [locked_am, locked_pm]:
-                            if lb and lb not in options:
-                                options.append(lb)
+                        st.markdown(f"**{rig_name} — {position}**")
+                        options_first = ["-- Auto --", "VACANT"] + on_duty_dropdown_list
+                        options_relief = ["-- None --", "-- Auto --", "VACANT"] + on_duty_dropdown_list
+                        for _, s_nm, _ in existing_segs:
+                            if s_nm and s_nm not in options_first:
+                                options_first.append(s_nm)
+                            if s_nm and s_nm not in options_relief:
+                                options_relief.append(s_nm)
 
-                        new_am_val = st.selectbox(
-                            "0700-1500 (AM) Lock:",
-                            options,
-                            index=options.index(locked_am) if locked_am in options else 0,
-                            key=f"ov_am_{rig_name}_{position}"
+                        curr_p1 = existing_segs[0][1] if len(existing_segs) >= 1 else "-- Auto --"
+                        curr_p2 = existing_segs[1][1] if len(existing_segs) >= 2 else "-- None --"
+                        curr_t2 = "Auto" if (len(existing_segs) < 2 or existing_segs[1][2] == "AUTO") else existing_segs[1][2]
+                        curr_p3 = existing_segs[2][1] if len(existing_segs) >= 3 else "-- None --"
+                        curr_t3 = "Auto" if (len(existing_segs) < 3 or existing_segs[2][2] == "AUTO") else existing_segs[2][2]
+                        curr_p4 = existing_segs[3][1] if len(existing_segs) >= 4 else "-- None --"
+                        curr_t4 = "Auto" if (len(existing_segs) < 4 or existing_segs[3][2] == "AUTO") else existing_segs[3][2]
+
+                        new_p1 = st.selectbox(
+                            "1st Person (0700 Start)",
+                            options_first,
+                            index=options_first.index(curr_p1) if curr_p1 in options_first else 0,
+                            key=f"ov_s1_{rig_name}_{position}"
                         )
-                        new_pm_val = st.selectbox(
-                            "1500-0700 (PM) Lock:",
-                            options,
-                            index=options.index(locked_pm) if locked_pm in options else 0,
-                            key=f"ov_pm_{rig_name}_{position}"
+
+                        r2_c1, r2_c2 = st.columns([2.3, 1])
+                        new_p2 = r2_c1.selectbox(
+                            "2nd Person (Relief 1)",
+                            options_relief,
+                            index=options_relief.index(curr_p2) if curr_p2 in options_relief else 0,
+                            key=f"ov_s2_{rig_name}_{position}"
                         )
-                        if st.button("Save Lock(s)", key=f"btn_{rig_name}_{position}", type="primary", use_container_width=True):
+                        new_t2 = r2_c2.text_input(
+                            "Time",
+                            value=curr_t2,
+                            placeholder="Auto",
+                            help="Leave as 'Auto' to detect time from OT/Leave/Trade automatically, or type 4-digit time (e.g. 1500).",
+                            key=f"ov_t2_{rig_name}_{position}"
+                        )
+
+                        r3_c1, r3_c2 = st.columns([2.3, 1])
+                        new_p3 = r3_c1.selectbox(
+                            "3rd Person (Relief 2)",
+                            options_relief,
+                            index=options_relief.index(curr_p3) if curr_p3 in options_relief else 0,
+                            key=f"ov_s3_{rig_name}_{position}"
+                        )
+                        new_t3 = r3_c2.text_input(
+                            "Time",
+                            value=curr_t3,
+                            placeholder="Auto",
+                            help="Leave as 'Auto' to detect time from OT/Leave/Trade automatically, or type 4-digit time (e.g. 0400).",
+                            key=f"ov_t3_{rig_name}_{position}"
+                        )
+
+                        with st.expander("➕ 4th Person (Optional)", expanded=(curr_p4 != "-- None --")):
+                            r4_c1, r4_c2 = st.columns([2.3, 1])
+                            new_p4 = r4_c1.selectbox(
+                                "4th Person (Relief 3)",
+                                options_relief,
+                                index=options_relief.index(curr_p4) if curr_p4 in options_relief else 0,
+                                key=f"ov_s4_{rig_name}_{position}"
+                            )
+                            new_t4 = r4_c2.text_input(
+                                "Time",
+                                value=curr_t4,
+                                placeholder="Auto",
+                                key=f"ov_t4_{rig_name}_{position}"
+                            )
+
+                        btn_s1, btn_s2 = st.columns([1.4, 1])
+                        save_clicked = btn_s1.button("💾 Save", key=f"btn_{rig_name}_{position}", type="primary", use_container_width=True)
+                        reset_clicked = btn_s2.button("🔄 Auto", key=f"rst_{rig_name}_{position}", use_container_width=True, help="Unlock this seat and return to Auto")
+
+                        if reset_clicked:
                             conn = get_db_connection()
                             try:
                                 c = conn.cursor()
-                                # Clear existing locks on this seat
+                                c.execute("DELETE FROM Manual_Overrides WHERE Target_Date = %s AND Seat = %s", (target_date_str, seat_name))
+                                log_audit_event(c, "Seat Lock Removed", target_date_str, f"Reset {seat_name} to Auto")
+                                conn.commit()
+                            finally:
+                                conn.close()
+                            st.rerun()
+
+                        if save_clicked:
+                            collected_slots = [(new_p1, "0700")]
+                            for cand_p, cand_t in [(new_p2, new_t2), (new_p3, new_t3), (new_p4, new_t4)]:
+                                if cand_p != "-- None --":
+                                    collected_slots.append((cand_p, normalize_time_token(cand_t)))
+
+                            conn = get_db_connection()
+                            try:
+                                c = conn.cursor()
                                 c.execute("DELETE FROM Manual_Overrides WHERE Target_Date = %s AND Seat = %s", (target_date_str, seat_name))
 
-                                # Helper to clear conflicting locks for a person in the same seat category (Primary vs Tanker vs Crash)
-                                def clear_person_period_lock(cur, p_name, target_per, target_seat_str):
-                                    if p_name in ["-- Auto --", "VACANT"]:
-                                        return
-                                    t_rig = target_seat_str.split(" | ")[0].strip()
-                                    cur.execute("SELECT id, Seat, Period FROM Manual_Overrides WHERE Target_Date = %s AND Name = %s", (target_date_str, p_name))
-                                    existing_rows = cur.fetchall()
-                                    for ex_id, ex_seat, ex_per in existing_rows:
+                                # Clear any single FULL lock on another seat in the same rig group for newly locked personnel
+                                t_rig = seat_name.split(" | ")[0].strip()
+                                for sl_name, _ in collected_slots:
+                                    if sl_name in ("-- Auto --", "VACANT"):
+                                        continue
+                                    c.execute("SELECT id, Seat, Period FROM Manual_Overrides WHERE Target_Date = %s AND Name = %s", (target_date_str, sl_name))
+                                    for ex_id, ex_seat, ex_per in c.fetchall():
                                         if str(ex_seat).startswith("ADMIN_CREW"):
                                             continue
                                         ex_rig = str(ex_seat).split(" | ")[0].strip()
@@ -3131,42 +3417,35 @@ if selected_page == "📋 Daily Roster":
                                             or (t_rig == "Tanker" and ex_rig == "Tanker")
                                             or (t_rig not in PRIMARY_RIGS and t_rig != "Tanker" and ex_rig not in PRIMARY_RIGS and ex_rig != "Tanker")
                                         )
-                                        if not same_group:
-                                            continue
-                                        ex_p = str(ex_per or "FULL").upper()
-                                        if target_per == "FULL":
-                                            cur.execute("DELETE FROM Manual_Overrides WHERE id = %s", (ex_id,))
-                                        elif target_per == "AM":
-                                            if ex_p == "AM":
-                                                cur.execute("DELETE FROM Manual_Overrides WHERE id = %s", (ex_id,))
-                                            elif ex_p == "FULL":
-                                                cur.execute("UPDATE Manual_Overrides SET Period = 'PM' WHERE id = %s", (ex_id,))
-                                        elif target_per == "PM":
-                                            if ex_p == "PM":
-                                                cur.execute("DELETE FROM Manual_Overrides WHERE id = %s", (ex_id,))
-                                            elif ex_p == "FULL":
-                                                cur.execute("UPDATE Manual_Overrides SET Period = 'AM' WHERE id = %s", (ex_id,))
+                                        if same_group and str(ex_per or "FULL").upper() == "FULL":
+                                            c.execute("DELETE FROM Manual_Overrides WHERE id = %s", (ex_id,))
 
-                                if new_am_val != "-- Auto --" and new_am_val == new_pm_val:
-                                    clear_person_period_lock(c, new_am_val, "FULL", seat_name)
-                                    c.execute(
-                                        "INSERT INTO Manual_Overrides (Target_Date, Name, Seat, Period) VALUES (%s, %s, %s, 'FULL')",
-                                        (target_date_str, new_am_val, seat_name)
-                                    )
+                                if len(collected_slots) == 1:
+                                    only_p = collected_slots[0][0]
+                                    if only_p != "-- Auto --":
+                                        c.execute(
+                                            "INSERT INTO Manual_Overrides (Target_Date, Name, Seat, Period) VALUES (%s, %s, %s, 'FULL')",
+                                            (target_date_str, only_p, seat_name)
+                                        )
+                                    audit_desc = f"{seat_name} set to {only_p}"
                                 else:
-                                    if new_am_val != "-- Auto --":
-                                        clear_person_period_lock(c, new_am_val, "AM", seat_name)
-                                        c.execute(
-                                            "INSERT INTO Manual_Overrides (Target_Date, Name, Seat, Period) VALUES (%s, %s, %s, 'AM')",
-                                            (target_date_str, new_am_val, seat_name)
-                                        )
-                                    if new_pm_val != "-- Auto --":
-                                        clear_person_period_lock(c, new_pm_val, "PM", seat_name)
-                                        c.execute(
-                                            "INSERT INTO Manual_Overrides (Target_Date, Name, Seat, Period) VALUES (%s, %s, %s, 'PM')",
-                                            (target_date_str, new_pm_val, seat_name)
-                                        )
-                                log_audit_event(c, "Seat Lock Updated", target_date_str, f"{seat_name} set to AM: {new_am_val}, PM: {new_pm_val}")
+                                    seg_inserts = []
+                                    desc_parts = []
+                                    for idx_sl, (sl_name, sl_time) in enumerate(collected_slots):
+                                        per_code = f"SEG:{idx_sl + 1}:{sl_time}"
+                                        seg_inserts.append((target_date_str, sl_name, seat_name, per_code))
+                                        if idx_sl == 0:
+                                            desc_parts.append(sl_name)
+                                        else:
+                                            t_lbl = "Auto" if sl_time == "AUTO" else sl_time
+                                            desc_parts.append(f"{sl_name} ({t_lbl})")
+                                    c.executemany(
+                                        "INSERT INTO Manual_Overrides (Target_Date, Name, Seat, Period) VALUES (%s, %s, %s, %s)",
+                                        seg_inserts
+                                    )
+                                    audit_desc = f"{seat_name} set to: " + " >> ".join(desc_parts)
+
+                                log_audit_event(c, "Seat Lock Updated", target_date_str, audit_desc)
                                 conn.commit()
                             finally:
                                 conn.close()
@@ -3367,8 +3646,15 @@ if selected_page == "📋 Daily Roster":
             conn = get_db_connection()
             try:
                 c = conn.cursor()
+                # Preserve any ADMIN_CREW additions
+                admin_crew_rows = []
+                if not overrides_df.empty:
+                    for _, ov_r in overrides_df.iterrows():
+                        if str(ov_r['seat']).startswith("ADMIN_CREW"):
+                            admin_crew_rows.append((target_date_str, ov_r['name'], ov_r['seat'], ov_r.get('period') or 'FULL'))
+
                 c.execute("DELETE FROM Manual_Overrides WHERE Target_Date = %s", (target_date_str,))
-                inserts = []
+                inserts = list(admin_crew_rows)
                 seen_am_primary = set()
                 seen_pm_primary = set()
                 for rig, seats in am_roster.items():
@@ -3378,6 +3664,17 @@ if selected_page == "📋 Daily Roster":
                         seat_name = f"{rig} | {pos}"
                         if seat_name not in all_seats_list:
                             continue
+                        existing_segs = seat_to_override_segments.get(seat_name, [])
+                        if len(existing_segs) >= 2:
+                            for idx_s, (_, seg_n, seg_t) in enumerate(existing_segs):
+                                clean_sn = clean_display_name(seg_n) if seg_n not in ("-- Auto --", "VACANT") else seg_n
+                                inserts.append((target_date_str, clean_sn, seat_name, f"SEG:{idx_s + 1}:{seg_t}"))
+                            if existing_segs[0][1] not in ("-- Auto --", "VACANT"):
+                                seen_am_primary.add(clean_display_name(existing_segs[0][1]))
+                            if existing_segs[-1][1] not in ("-- Auto --", "VACANT"):
+                                seen_pm_primary.add(clean_display_name(existing_segs[-1][1]))
+                            continue
+
                         pm_name = pm_roster[rig][pos]
                         clean_am = clean_display_name(am_name) if am_name else ""
                         clean_pm = clean_display_name(pm_name) if pm_name else ""
@@ -3390,11 +3687,11 @@ if selected_page == "📋 Daily Roster":
                                     seen_pm_primary.add(clean_am)
                         else:
                             if clean_am and (clean_am not in seen_am_primary or clean_am == "VACANT"):
-                                inserts.append((target_date_str, clean_am, seat_name, "AM"))
+                                inserts.append((target_date_str, clean_am, seat_name, "SEG:1:0700"))
                                 if clean_am != "VACANT":
                                     seen_am_primary.add(clean_am)
                             if clean_pm and (clean_pm not in seen_pm_primary or clean_pm == "VACANT"):
-                                inserts.append((target_date_str, clean_pm, seat_name, "PM"))
+                                inserts.append((target_date_str, clean_pm, seat_name, "SEG:2:AUTO"))
                                 if clean_pm != "VACANT":
                                     seen_pm_primary.add(clean_pm)
                 if inserts:
@@ -3431,8 +3728,8 @@ if selected_page == "📋 Daily Roster":
                 o_seat = st.selectbox("Assign to Seat (or Auto-Assign)", seat_override_options, index=1, key="ov_s")
                 period_labels = {
                     "FULL": "Full Shift (0700-0700)",
-                    "AM": "Partial: 0700-1500 (AM Only)",
-                    "PM": "Partial: 1500-0700 (PM Remainder)"
+                    "AM": "1st Coverage (0700 Start)",
+                    "PM": "Relief Coverage (Auto Time)"
                 }
                 o_period = st.selectbox(
                     "Shift Portion",
@@ -3513,8 +3810,7 @@ if selected_page == "📋 Daily Roster":
                 for _, ov in overrides_df.iterrows():
                     with st.container(border=True):
                         cols = st.columns([4, 1])
-                        per_tag = str(ov.get('period') or 'FULL').upper()
-                        per_badge = "Full Shift" if per_tag == "FULL" else ("0700-1500 (AM)" if per_tag == "AM" else "1500-0700 (PM)")
+                        per_badge = format_override_period_badge(ov.get('period') or 'FULL')
                         seat_disp = "Added to Active Shift Crew (Auto-Seat)" if str(ov['seat']).startswith("ADMIN_CREW") else ov['seat']
                         cols[0].markdown(f"**{ov['name']}** ➡️ {seat_disp} &nbsp; `[{per_badge}]`")
                         if cols[1].button("🗑", key=f"del_ov_{ov['id']}", use_container_width=True):
