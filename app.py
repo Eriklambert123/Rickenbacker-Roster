@@ -1,4 +1,4 @@
-# Rickenbacker Fire Department Management (v18)
+# Rickenbacker Fire Department Management (v19)
 import streamlit as st
 import psycopg2
 import pandas as pd
@@ -8,6 +8,7 @@ import time
 import io
 import copy
 import itertools
+import re
 import warnings
 from zoneinfo import ZoneInfo
 
@@ -188,6 +189,358 @@ def get_icon(entry_type):
         "Mandatory": "🚨", "Guard Personnel On-Duty": "🫡"
     }
     return icons.get(entry_type, "📌")
+
+
+
+EVENT_TYPE_OPTIONS = [
+    "Training",
+    "OI Review",
+    "Building Familiarization",
+    "Meeting",
+    "Inspection",
+    "Important Event",
+    "Other"
+]
+
+
+def get_event_icon(event_type):
+    et = str(event_type or "").strip()
+    return {
+        "Training": "📚",
+        "OI Review": "📘",
+        "Building Familiarization": "🏢",
+        "Meeting": "🗣️",
+        "Inspection": "🔍",
+        "Important Event": "⭐",
+        "Other": "📅"
+    }.get(et, "📅")
+
+
+def format_event_time_span(start_t, end_t):
+    s = str(start_t or "").strip()
+    e = str(end_t or "").strip()
+    if s.lower() in ("nan", "none"):
+        s = ""
+    if e.lower() in ("nan", "none"):
+        e = ""
+    if s and e:
+        return f"{s}-{e}"
+    if s:
+        return s
+    if e:
+        return e
+    return ""
+
+
+def parse_monthly_training_pairs(mt_str, inst_str):
+    """
+    Splits semicolon-separated Monthly Training topics and pairs each topic with its instructor.
+    Handles formats like:
+      "Fire Suppression Systems [T2, T3]; Installation Emergency Management [T3]"
+      "FF Schaefer (Fire Suppression Systems); Capt. Lambert (Installation Emergency Management)"
+    """
+    mt_clean = str(mt_str or "").strip()
+    inst_clean = str(inst_str or "").strip()
+    if not mt_clean or mt_clean.lower() in ("none scheduled", "-", "n/a", "nan", "weekend - no scheduled training"):
+        return []
+
+    topics = [t.strip() for t in mt_clean.split(";") if t.strip()]
+    inst_parts = [p.strip() for p in inst_clean.split(";") if p.strip() and p.strip() != "-"]
+
+    results = []
+    if len(topics) == 1:
+        single_inst = inst_parts[0] if inst_parts else "-- None --"
+        t_base = re.sub(r"\s*\[[^\]]+\]\s*$", "", topics[0]).strip()
+        if t_base and single_inst.endswith(f"({t_base})"):
+            single_inst = single_inst[:-len(f"({t_base})")].strip()
+        results.append((topics[0], single_inst))
+        return results
+
+    for idx, topic in enumerate(topics):
+        t_base = re.sub(r"\s*\[[^\]]+\]\s*$", "", topic).strip()
+        matched_inst = None
+
+        for ip in inst_parts:
+            if t_base and ip.lower().endswith(f"({t_base.lower()})"):
+                matched_inst = ip[:-len(f"({t_base})")].strip()
+                break
+
+        if not matched_inst and idx < len(inst_parts):
+            ip = inst_parts[idx]
+            m_tail = re.match(r"^(.*?)\s*\(([^()]+)\)\s*$", ip)
+            if m_tail and m_tail.group(2).strip().lower() != "chief of training":
+                matched_inst = m_tail.group(1).strip()
+            else:
+                matched_inst = ip
+
+        if not matched_inst:
+            matched_inst = inst_parts[0] if inst_parts else "-- None --"
+
+        results.append((topic, matched_inst))
+    return results
+
+
+def parse_training_schedule_dataframe(df_in, default_start="", default_end="", include_buffer_days=False):
+    """
+    Parses a Rickenbacker Training Schedule Excel sheet (Tab 1 layout) into a list of
+    (target_date, event_type, description, start_time, end_time, instructor) tuples.
+    Automatically detects header rows even if the Excel sheet has a title banner above the headers.
+    """
+    if df_in is None or df_in.empty:
+        return []
+
+    df_work = df_in.copy()
+    col_strs = [str(c).strip().lower() for c in df_work.columns]
+    if not any("date" in cs for cs in col_strs):
+        # Look for header row within the first 10 rows
+        hdr_idx = None
+        for r_idx in range(min(10, len(df_work))):
+            row_vals = [str(v).strip().lower() for v in df_work.iloc[r_idx].tolist()]
+            if any(v == "date" or "scheduled date" in v for v in row_vals):
+                hdr_idx = r_idx
+                break
+        if hdr_idx is not None:
+            df_work.columns = [str(v).strip() for v in df_work.iloc[hdr_idx].tolist()]
+            df_work = df_work.iloc[hdr_idx + 1:].reset_index(drop=True)
+
+    def find_col(patterns):
+        for col in df_work.columns:
+            cl = str(col).strip().lower()
+            if all(p in cl for p in patterns):
+                return col
+        return None
+
+    date_col = find_col(["date"])
+    mt_col = find_col(["monthly training"]) or find_col(["scheduled", "training"])
+    mt_inst_col = find_col(["monthly training", "instructor"])
+    cat_col = find_col(["category"])
+    oi_bldg_col = find_col(["assigned oi"]) or find_col(["building"])
+    oi_inst_col = find_col(["oi / building", "instructor"]) or find_col(["building", "instructor"])
+
+    if not date_col:
+        return []
+
+    parsed_events = []
+    for _, row in df_work.iterrows():
+        raw_dt = row.get(date_col)
+        if pd.isna(raw_dt):
+            continue
+        dt_str = ""
+        if isinstance(raw_dt, (datetime.datetime, datetime.date, pd.Timestamp)):
+            dt_str = raw_dt.strftime("%Y-%m-%d")
+        else:
+            s_val = str(raw_dt).strip()
+            m_iso = re.match(r"^(\d{4}-\d{2}-\d{2})", s_val)
+            if m_iso:
+                dt_str = m_iso.group(1)
+            else:
+                try:
+                    dt_parsed = pd.to_datetime(s_val)
+                    dt_str = dt_parsed.strftime("%Y-%m-%d")
+                except Exception:
+                    continue
+        if not dt_str:
+            continue
+
+        # 1. Monthly Training topics
+        if mt_col:
+            mt_val = "" if pd.isna(row.get(mt_col)) else str(row.get(mt_col)).strip()
+            mt_inst_val = "" if (not mt_inst_col or pd.isna(row.get(mt_inst_col))) else str(row.get(mt_inst_col)).strip()
+            for desc, inst in parse_monthly_training_pairs(mt_val, mt_inst_val):
+                parsed_events.append((dt_str, "Training", desc, default_start, default_end, inst))
+
+        # 2. OI / Base Building assignments
+        if oi_bldg_col:
+            cat_val = "" if (not cat_col or pd.isna(row.get(cat_col))) else str(row.get(cat_col)).strip()
+            item_val = "" if pd.isna(row.get(oi_bldg_col)) else str(row.get(oi_bldg_col)).strip()
+            inst_val = "" if (not oi_inst_col or pd.isna(row.get(oi_inst_col))) else str(row.get(oi_inst_col)).strip()
+            if inst_val in ("", "-", "nan", "None"):
+                inst_val = "-- None --"
+            if not item_val or item_val in ("-", "nan", "None"):
+                continue
+
+            cat_low = cat_val.lower()
+            if "buffer" in cat_low or "make-up" in cat_low or "holiday buffer" in item_val.lower():
+                if include_buffer_days:
+                    parsed_events.append((dt_str, "Training", item_val, default_start, default_end, inst_val))
+            elif "operating instruction" in cat_low or item_val.upper().startswith("OI "):
+                parsed_events.append((dt_str, "OI Review", item_val, default_start, default_end, inst_val))
+            elif "building" in cat_low or item_val.lower().startswith("bldg"):
+                parsed_events.append((dt_str, "Building Familiarization", item_val, default_start, default_end, inst_val))
+            else:
+                parsed_events.append((dt_str, "Training", item_val, default_start, default_end, inst_val))
+
+    return parsed_events
+
+
+B_SHIFT_2027_TRAINING_EVENTS = [
+    ('2027-01-06', 'OI Review', 'OI 32-01: Work Schedules', 'Capt. Lambert'),
+    ('2027-01-12', 'Building Familiarization', 'Bldg. 820', 'Capt. Lambert'),
+    ('2027-01-15', 'OI Review', 'OI 32-02: Station Wear and Uniforms', 'LT Roach'),
+    ('2027-01-18', 'Building Familiarization', 'Bldg. 846 (Upper Compound & Army Reserve)', 'LT Roach'),
+    ('2027-01-21', 'OI Review', 'OI 32-03: Notification of Support Agencies', 'FF Downing'),
+    ('2027-01-27', 'Building Familiarization', 'Bldg. 848', 'FF Downing'),
+    ('2027-02-02', 'Training', 'Mechanical Advantage (Ropes) [T1, T3]', 'Capt. Lambert'),
+    ('2027-02-02', 'OI Review', 'OI 32-05: FD Training Program', 'FF Rickord'),
+    ('2027-02-05', 'Training', 'Standard Operating Procedures [T2, T3]', 'LT Roach'),
+    ('2027-02-05', 'Training', 'Near Miss Report [T1, T2, T3]', 'FF Downing'),
+    ('2027-02-05', 'Building Familiarization', 'Bldg. 849', 'FF Rickord'),
+    ('2027-02-08', 'Training', 'Salvage and Overhaul [T1]', 'FF Rickord'),
+    ('2027-02-08', 'Training', 'Water Supplies, Fire Hose & Fire Streams [T1, T2]', 'FF Elswick'),
+    ('2027-02-08', 'Training', 'Pump Operations & Fireground Hydraulics [T1, T2]', 'FF Mefford'),
+    ('2027-02-08', 'OI Review', 'OI 32-06: Staffing and OT', 'FF Elswick'),
+    ('2027-02-11', 'Training', 'ARFF Vehicle Proficiency Training [T1]', 'FF Payne'),
+    ('2027-02-11', 'Building Familiarization', 'Bldg. 864', 'FF Elswick'),
+    ('2027-02-17', 'Training', 'Fire Suppression Systems [T2, T3]', 'FF Schaefer'),
+    ('2027-02-17', 'Training', 'Installation Emergency Management [T3]', 'Capt. Lambert'),
+    ('2027-02-17', 'OI Review', 'OI 32-07: RIT Procedures', 'FF Mefford'),
+    ('2027-02-23', 'Building Familiarization', 'Bldg. 872', 'FF Mefford'),
+    ('2027-02-26', 'OI Review', 'OI 32-08: Attach 5, Respiratory Protection Program', 'FF Payne'),
+    ('2027-03-01', 'Training', 'Fire Alarm Systems [T1, T2, T3]', 'FF Martin'),
+    ('2027-03-01', 'Training', 'Fire Hazard ID & Mitigation [T1, T2, T3]', 'Capt. Lambert'),
+    ('2027-03-01', 'Building Familiarization', 'Bldg. 875', 'FF Payne'),
+    ('2027-03-04', 'Training', 'Health & Wellness [T1, T2, T3]', 'LT Roach'),
+    ('2027-03-04', 'Training', 'SAPR for First Responders [T1, T2, T3]', 'FF Downing'),
+    ('2027-03-04', 'OI Review', 'OI 32-09: FD Driver Operations', 'FF Schaefer'),
+    ('2027-03-10', 'Training', 'Ropes and Knots [T1, T2]', 'FF Rickord'),
+    ('2027-03-10', 'Building Familiarization', 'Bldg. 876', 'FF Schaefer'),
+    ('2027-03-16', 'Training', 'PPE Daily Inspection [T1, T2]', 'FF Elswick'),
+    ('2027-03-16', 'Training', 'PPE Risk Enterprise Assessment [T3]', 'Capt. Lambert'),
+    ('2027-03-16', 'OI Review', 'OI 32-10: Departmental Radios', 'FF Martin'),
+    ('2027-03-19', 'Training', 'Shoring [T1, T3]', 'FF Mefford'),
+    ('2027-03-19', 'Building Familiarization', 'Bldg. 879', 'FF Martin'),
+    ('2027-03-22', 'OI Review', 'OI 32-11: Emergency Incident Rehab', 'Capt. Lambert'),
+    ('2027-03-25', 'Building Familiarization', 'Bldg. 883', 'Capt. Lambert'),
+    ('2027-03-31', 'OI Review', 'OI 32-12: RFD Organization and Structure', 'LT Roach'),
+    ('2027-04-06', 'Training', 'Fire Behavior [T1]', 'FF Payne'),
+    ('2027-04-06', 'Training', 'Wildland Urban Interface [T1, T2, T3]', 'FF Schaefer'),
+    ('2027-04-06', 'Building Familiarization', 'Bldg. 885', 'LT Roach'),
+    ('2027-04-09', 'Training', 'Ladders [T1]', 'FF Martin'),
+    ('2027-04-09', 'Training', 'Patient Packaging [T1, T3]', 'Capt. Lambert'),
+    ('2027-04-09', 'OI Review', 'OI 32-13: Personnel Accountability System', 'FF Downing'),
+    ('2027-04-12', 'Training', 'Structural Exercise [T1, T2, T3]', 'AC McNamara (Chief of Training)'),
+    ('2027-04-12', 'Training', 'Engine / MWS Vehicle Proficiency [T1]', 'LT Roach'),
+    ('2027-04-12', 'Building Familiarization', 'Bldg. 887', 'FF Downing'),
+    ('2027-04-15', 'Training', 'Health / Wellness [T1, T2, T3]', 'FF Downing'),
+    ('2027-04-15', 'Training', 'Life Safety & Code Enforcement [T2, T3]', 'FF Rickord'),
+    ('2027-04-15', 'OI Review', 'OI 32-14: Member Assistance Program', 'FF Rickord'),
+    ('2027-04-21', 'Training', 'C-26 Egress / Familiarization [T1, T2, T3]', 'FF Elswick'),
+    ('2027-04-21', 'Building Familiarization', 'Bldg. 888', 'FF Rickord'),
+    ('2027-04-27', 'OI Review', 'OI 32-15: Infectious Control', 'FF Elswick'),
+    ('2027-04-30', 'Building Familiarization', 'Marine Corps and Naval Reserve', 'FF Elswick'),
+    ('2027-05-03', 'Training', 'Aircraft Response & Firefighting Principles [T1, T2]', 'FF Mefford'),
+    ('2027-05-03', 'Training', 'ARFF Vehicle Proficiency Training [T1]', 'FF Payne'),
+    ('2027-05-03', 'OI Review', 'OI 32-16: PPE and Clothing', 'FF Mefford'),
+    ('2027-05-06', 'Training', 'Vehicle Safety / Emergency Vehicle Ops [T1, T2]', 'FF Schaefer'),
+    ('2027-05-06', 'Training', 'Near Miss Report [T1, T2, T3]', 'FF Martin'),
+    ('2027-05-06', 'Training', 'Planning for Resource Allocation [T3]', 'Capt. Lambert'),
+    ('2027-05-06', 'Training', 'Field Inspections [T2, T3]', 'Capt. Lambert'),
+    ('2027-05-06', 'Building Familiarization', 'Bldg. 903', 'FF Mefford'),
+    ('2027-05-12', 'Training', 'Fire Control [T1, T2]', 'LT Roach'),
+    ('2027-05-12', 'Training', 'Ventilation [T1, T2]', 'FF Downing'),
+    ('2027-05-12', 'Training', 'Salvage and Overhaul [T1, T2]', 'FF Rickord'),
+    ('2027-05-12', 'OI Review', 'OI 32-17: Incident Command System', 'FF Payne'),
+    ('2027-05-18', 'Training', 'LIVE BURNS', 'AC McNamara (Chief of Training)'),
+    ('2027-05-18', 'Building Familiarization', 'Bldg. 904', 'FF Payne'),
+    ('2027-05-21', 'Training', 'UH-60 Egress / Familiarization [T1, T2, T3]', 'FF Elswick'),
+    ('2027-05-21', 'OI Review', 'OI 32-18: Civil Disturbance Response', 'FF Schaefer'),
+    ('2027-05-24', 'Building Familiarization', 'Bldg. 909', 'FF Schaefer'),
+    ('2027-05-27', 'OI Review', 'OI 32-19: Critical Incident Stress Program', 'FF Martin'),
+    ('2027-06-02', 'Training', 'Fireground Search & Rescue [T1, T2]', 'FF Mefford'),
+    ('2027-06-02', 'Training', 'Fireground Survival / RIT [T1, T2, T3]', 'FF Payne'),
+    ('2027-06-02', 'Training', 'SCBA [T1]', 'FF Schaefer'),
+    ('2027-06-02', 'Building Familiarization', 'Bldg. 911', 'FF Martin'),
+    ('2027-06-08', 'Training', 'Health / Wellness [T1, T2, T3]', 'FF Martin'),
+    ('2027-06-08', 'Training', 'NIOSH Annual FF Fatality Study [T1, T2, T3]', 'Capt. Lambert'),
+    ('2027-06-08', 'OI Review', 'OI 32-20: HazMat Chemical Incidents', 'Capt. Lambert'),
+    ('2027-06-11', 'Training', 'Forcible Entry [T1, T2]', 'LT Roach'),
+    ('2027-06-11', 'Training', 'Vehicle Extrication [T1, T2]', 'FF Downing'),
+    ('2027-06-11', 'Building Familiarization', 'Bldg. 915', 'Capt. Lambert'),
+    ('2027-06-14', 'OI Review', 'OI 32-21: Post Incident Critique', 'LT Roach'),
+    ('2027-06-17', 'Building Familiarization', 'Bldg. 916 (Access Rd & Baker Dr)', 'LT Roach'),
+    ('2027-06-23', 'OI Review', 'OI 32-22: On-Scene Rapid Resupply of Crash Vehicles', 'FF Downing'),
+    ('2027-06-29', 'Building Familiarization', 'Bldg. 917', 'FF Downing'),
+    ('2027-07-02', 'Training', 'HazMat (to include POL Firefighting) [T1, T2, T3]', 'FF Rickord'),
+    ('2027-07-02', 'OI Review', 'OI 32-23: Confined Space', 'FF Rickord'),
+    ('2027-07-05', 'Training', 'Health / Wellness [T1, T2, T3]', 'FF Elswick'),
+    ('2027-07-05', 'Training', 'Near Miss Report [T1, T2, T3]', 'FF Mefford'),
+    ('2027-07-05', 'Training', 'PPE Daily Inspection [T1, T2]', 'FF Payne'),
+    ('2027-07-05', 'Building Familiarization', 'Bldg. 918', 'FF Rickord'),
+    ('2027-07-08', 'OI Review', 'OI 32-24: Fire Alarm and Reporting Procedures', 'FF Elswick'),
+    ('2027-07-14', 'Building Familiarization', 'Bldg. 919', 'FF Elswick'),
+    ('2027-07-20', 'OI Review', 'OI 32-25: Recall of Off Duty FD Personnel', 'FF Mefford'),
+    ('2027-07-23', 'Building Familiarization', 'Bldg. 920', 'FF Mefford'),
+    ('2027-07-26', 'OI Review', 'OI 32-26: D/O Inspection and Maintenance of FD Vehicles', 'FF Payne'),
+    ('2027-07-29', 'Building Familiarization', 'Bldg. 921', 'FF Payne'),
+    ('2027-08-04', 'Training', 'Incident Command System [T1, T2, T3]', 'FF Schaefer'),
+    ('2027-08-04', 'OI Review', 'OI 32-28: FACC Operations', 'FF Schaefer'),
+    ('2027-08-10', 'Training', 'Ladders [T1, T2]', 'FF Martin'),
+    ('2027-08-10', 'Training', 'Ropes and Knots [T1]', 'Capt. Lambert'),
+    ('2027-08-10', 'Building Familiarization', 'Bldg. 922', 'FF Schaefer'),
+    ('2027-08-13', 'Training', 'Fireground Survival / RIT [T1, T2, T3]', 'LT Roach'),
+    ('2027-08-13', 'Training', 'Structural Exercise [T1, T2, T3]', 'AC McNamara (Chief of Training)'),
+    ('2027-08-13', 'OI Review', 'OI 32-29: Support Vehicles and Equipment', 'FF Martin'),
+    ('2027-08-16', 'Training', 'KC-135 Egress / Familiarization [T1, T2, T3]', 'FF Downing'),
+    ('2027-08-16', 'Training', 'ARFF Vehicle Proficiency Training [T1]', 'FF Rickord'),
+    ('2027-08-16', 'Building Familiarization', 'Bldg. 929', 'FF Martin'),
+    ('2027-08-19', 'OI Review', 'OI 32-30: Mutual Aid', 'Capt. Lambert'),
+    ('2027-08-25', 'Building Familiarization', 'Bldg. 930', 'Capt. Lambert'),
+    ('2027-08-31', 'OI Review', 'OI 32-31: Emergency Response On/Off Base', 'LT Roach'),
+    ('2027-09-03', 'Training', 'Fire Control [T1]', 'FF Elswick'),
+    ('2027-09-03', 'Training', 'Ventilation [T1]', 'FF Mefford'),
+    ('2027-09-03', 'Building Familiarization', 'Bldg. 932', 'LT Roach'),
+    ('2027-09-06', 'Training', 'Confined Space Exercise [T1, T2, T3]', 'AC McNamara (Chief of Training)'),
+    ('2027-09-06', 'OI Review', 'OI 32-32: D/O Training Procedures', 'FF Downing'),
+    ('2027-09-09', 'Training', 'Health / Wellness [T1, T2, T3]', 'FF Payne'),
+    ('2027-09-09', 'Training', 'Incident Safety Officer (ISO) Responsibilities [T2, T3]', 'FF Schaefer'),
+    ('2027-09-09', 'Building Familiarization', 'Bldg. 933', 'FF Downing'),
+    ('2027-09-15', 'Training', 'Pump Operations & Fireground Hydraulics [T1, T2]', 'FF Martin'),
+    ('2027-09-15', 'Training', 'Water Supplies, Fire Hose & Fire Streams [T1]', 'Capt. Lambert'),
+    ('2027-09-15', 'OI Review', 'OI 32-33: Occupational Health and Safety', 'FF Rickord'),
+    ('2027-09-21', 'Training', 'C-26 Egress / Familiarization [T1, T2, T3]', 'LT Roach'),
+    ('2027-09-21', 'Building Familiarization', 'Bldg. 939', 'FF Rickord'),
+    ('2027-09-24', 'OI Review', 'OI 32-34: Aircraft Hot Brakes and Wheel Fires', 'FF Elswick'),
+    ('2027-09-27', 'Building Familiarization', 'Bldg. 940', 'FF Elswick'),
+    ('2027-09-30', 'OI Review', 'OI 32-35: Fuel Spill Procedures', 'FF Mefford'),
+    ('2027-10-06', 'Training', 'Health / Wellness [T1, T2, T3]', 'FF Downing'),
+    ('2027-10-06', 'Building Familiarization', 'Bldg. 941', 'FF Mefford'),
+    ('2027-10-12', 'Training', 'Installation Explosive Safety [T1, T2, T3]', 'FF Rickord'),
+    ('2027-10-12', 'Training', 'Vehicle Safety / Emergency Vehicle Ops [T1, T2]', 'FF Elswick'),
+    ('2027-10-12', 'OI Review', 'OI 32-36: Selective Response', 'FF Payne'),
+    ('2027-10-15', 'Training', 'Vehicle Extrication [T1]', 'FF Mefford'),
+    ('2027-10-15', 'Building Familiarization', 'Bldg. 943', 'FF Payne'),
+    ('2027-10-18', 'Training', 'HazMat Exercise [T1, T2, T3]', 'AC McNamara (Chief of Training)'),
+    ('2027-10-18', 'OI Review', 'OI 32-37: Emergency Medical Response', 'FF Schaefer'),
+    ('2027-10-21', 'Training', 'UH-60 Egress / Familiarization [T1, T2, T3]', 'FF Payne'),
+    ('2027-10-21', 'Building Familiarization', 'Bldg. 944', 'FF Schaefer'),
+    ('2027-10-27', 'OI Review', 'OI 32-38: Risk Management Plan', 'FF Martin'),
+    ('2027-11-02', 'Training', 'Forcible Entry [T1]', 'FF Schaefer'),
+    ('2027-11-02', 'Training', 'Fireground Search & Rescue [T1]', 'FF Martin'),
+    ('2027-11-02', 'Building Familiarization', 'Bldg. 945', 'FF Martin'),
+    ('2027-11-05', 'Training', 'Structural Exercise [T1, T2, T3]', 'AC McNamara (Chief of Training)'),
+    ('2027-11-05', 'Training', 'Structural / MWS Vehicle Proficiency [T1]', 'Capt. Lambert'),
+    ('2027-11-05', 'OI Review', 'OI 32-39: Ballistic Vest Wear and Use', 'FF Downing'),
+    ('2027-11-08', 'Training', 'Near Miss Report [T1, T2, T3]', 'LT Roach'),
+    ('2027-11-08', 'Training', 'Strategic / Master Planning [T3]', 'Capt. Lambert'),
+    ('2027-11-08', 'Building Familiarization', 'Bldg. 946', 'Capt. Lambert'),
+    ('2027-11-11', 'Training', 'ARFF Vehicle Proficiency Training [T1]', 'FF Downing'),
+    ('2027-11-11', 'OI Review', 'OI 32-40: Bed Bug Procedures', 'FF Rickord'),
+    ('2027-11-17', 'Training', 'Type 3 Incident Exercise [T1, T2, T3]', 'AC McNamara (Chief of Training)'),
+    ('2027-11-17', 'Building Familiarization', 'Bldg. 950', 'LT Roach'),
+    ('2027-11-23', 'OI Review', 'OI 32-41: Urgent Mayday Communications', 'FF Elswick'),
+    ('2027-11-26', 'Building Familiarization', 'Bldg. 1880', 'FF Rickord'),
+    ('2027-11-29', 'OI Review', 'OI 32-42: Hydrant Testing Procedures', 'FF Payne'),
+    ('2027-12-02', 'Training', 'Fall Protection [T1, T2, T3]', 'FF Rickord'),
+    ('2027-12-02', 'Training', 'Health & Safety Program [T2, T3]', 'FF Elswick'),
+    ('2027-12-02', 'Training', 'Health / Wellness [T1, T2, T3]', 'FF Mefford'),
+    ('2027-12-02', 'Building Familiarization', 'Bldg. 2000', 'FF Mefford'),
+    ('2027-12-08', 'Training', 'Infectious Disease [T1, T2, T3]', 'FF Payne'),
+    ('2027-12-08', 'Training', 'Type 3 Incident Tabletop [T1, T2, T3]', 'AC McNamara (Chief of Training)'),
+    ('2027-12-08', 'OI Review', 'OI 32-43: Hose Testing Procedures', 'FF Schaefer'),
+    ('2027-12-14', 'Building Familiarization', 'Bldg. 2004', 'FF Payne'),
+    ('2027-12-17', 'OI Review', 'OI 32-44: ARFF Time & Distance', 'FF Martin'),
+    ('2027-12-20', 'Building Familiarization', 'Bldg. 2005', 'FF Schaefer'),
+]
 
 
 def clean_display_name(name_str):
@@ -3042,8 +3395,11 @@ events_items = []
 day_events = events_df[events_df['target_date'] == target_date_str] if not events_df.empty else pd.DataFrame()
 if not day_events.empty:
     for _, ev in day_events.iterrows():
-        inst = f" (Instructor: {ev['instructor']})" if pd.notna(ev.get('instructor')) and ev.get('instructor') not in ["", "-- None --"] else ""
-        events_items.append(f"<li><b>{ev['event_type']}:</b> {ev['description']} | {ev['start_time']}-{ev['end_time']}{inst}</li>")
+        ev_icon = get_event_icon(ev.get('event_type'))
+        t_span = format_event_time_span(ev.get('start_time'), ev.get('end_time'))
+        time_part = f" | {t_span}" if t_span else ""
+        inst = f" (Instructor: {ev['instructor']})" if pd.notna(ev.get('instructor')) and str(ev.get('instructor')).strip() not in ["", "-- None --", "-"] else ""
+        events_items.append(f"<li>{ev_icon} <b>{ev['event_type']}:</b> {ev['description']}{time_part}{inst}</li>")
 
 for rem in due_reminders_events:
     r_assign = str(rem.get('assigned_to', '') or 'All On-Duty Crew').strip()
@@ -4606,25 +4962,36 @@ elif selected_page == "📆 Training & Events":
     st.subheader("📆 Training & Events")
 
     if is_admin:
-        ev_tabs = st.tabs(["📅 Calendar View", "✍️ Log New Event"])
+        ev_tabs = st.tabs(["📅 Calendar View", "✍️ Log New Event", "📥 Bulk Import Training"])
         tab_ev_cal = ev_tabs[0]
         tab_ev_log = ev_tabs[1]
+        tab_ev_import = ev_tabs[2]
     else:
         tab_ev_cal = st.container()
         tab_ev_log = None
+        tab_ev_import = None
 
     with tab_ev_cal:
-        cal_col1, cal_col2, _ = st.columns([1, 1, 4])
+        cal_col1, cal_col2, cal_col3 = st.columns([1, 1, 4])
         with cal_col1:
             selected_month = st.selectbox("Month", range(1, 13), index=target_date.month - 1, format_func=lambda x: calendar.month_name[x], key="ev_month")
         with cal_col2:
             selected_year = st.selectbox("Year", dynamic_years, index=dynamic_years.index(target_date.year), key="ev_year")
+        with cal_col3:
+            st.markdown(
+                "<div style='padding-top: 32px; font-size: 0.9em; color: #555;'>"
+                "📚 Training &nbsp;&nbsp;|&nbsp;&nbsp; 📘 OI Review &nbsp;&nbsp;|&nbsp;&nbsp; 🏢 Building Familiarization &nbsp;&nbsp;|&nbsp;&nbsp; 🗣️ Meeting &nbsp;&nbsp;|&nbsp;&nbsp; 🔍 Inspection"
+                "</div>",
+                unsafe_allow_html=True
+            )
         st.divider()
         cal_matrix = calendar.monthcalendar(selected_year, selected_month)
         days_of_week = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
         header_cols = st.columns(7)
         for i, day_name in enumerate(days_of_week):
             header_cols[i].markdown(f"<h5 style='text-align: center;'>{day_name}</h5>", unsafe_allow_html=True)
+
+        instructor_edit_opts = ["-- None --"] + sorted(list(set(all_names).union(admin_names)))
 
         for week in cal_matrix:
             week_cols = st.columns(7)
@@ -4648,23 +5015,60 @@ elif selected_page == "📆 Training & Events":
 
                             if not day_events.empty:
                                 for _, ev in day_events.iterrows():
-                                    icon = "📚" if ev['event_type'] == "Training" else "📅"
-                                    with st.popover(f"{icon} {ev['description']}", use_container_width=True):
-                                        st.markdown(f"**{ev['event_type']}**")
-                                        st.write(f"⏱️ {ev['start_time']} - {ev['end_time']}")
-                                        st.write(f"📝 {ev['description']}")
+                                    icon = get_event_icon(ev['event_type'])
+                                    instructor_val = str(ev.get('instructor') or "").strip()
+                                    if instructor_val.lower() in ("nan", "none"):
+                                        instructor_val = ""
+                                    has_inst = instructor_val not in ("", "-- None --", "-")
+                                    pop_label = f"{icon} {ev['description']}"
+                                    if has_inst:
+                                        pop_label += f" ({instructor_val})"
 
-                                        instructor_val = ev.get('instructor')
-                                        if pd.notna(instructor_val) and instructor_val not in ["", "-- None --"]:
+                                    with st.popover(pop_label, use_container_width=True):
+                                        st.markdown(f"**{icon} {ev['event_type']}**")
+                                        t_span_disp = format_event_time_span(ev.get('start_time'), ev.get('end_time'))
+                                        if t_span_disp:
+                                            st.write(f"⏱️ {t_span_disp}")
+                                        st.write(f"📝 {ev['description']}")
+                                        if has_inst:
                                             st.write(f"👨‍🏫 **Instructor:** {instructor_val}")
 
                                         if is_admin:
-                                            if st.button("🗑️ Cancel Event", key=f"del_ev_cal_{ev['id']}", type="primary", use_container_width=True):
+                                            st.divider()
+                                            with st.form(f"edit_ev_cal_form_{ev['id']}"):
+                                                ed_ev_dt = st.date_input("Date", value=current_date, key=f"ed_evd_{ev['id']}")
+                                                et_opts = EVENT_TYPE_OPTIONS if ev['event_type'] in EVENT_TYPE_OPTIONS else [ev['event_type']] + EVENT_TYPE_OPTIONS
+                                                ed_ev_type = st.selectbox("Event Type", et_opts, index=et_opts.index(ev['event_type']), key=f"ed_evt_{ev['id']}")
+                                                ed_ev_desc = st.text_input("Description", value=str(ev['description']), key=f"ed_evdesc_{ev['id']}")
+                                                ed_ev_inst = st.text_input("Instructor (Optional)", value=(instructor_val if has_inst else ""), placeholder="e.g., Capt. Lambert", key=f"ed_evi_{ev['id']}")
+                                                et_c1, et_c2 = st.columns(2)
+                                                ed_ev_s = et_c1.text_input("Start", value="" if pd.isna(ev.get('start_time')) else str(ev.get('start_time')), placeholder="Optional", key=f"ed_evs_{ev['id']}")
+                                                ed_ev_e = et_c2.text_input("End", value="" if pd.isna(ev.get('end_time')) else str(ev.get('end_time')), placeholder="Optional", key=f"ed_eve_{ev['id']}")
+                                                if st.form_submit_button("💾 Save Changes", type="primary", use_container_width=True):
+                                                    if not ed_ev_desc.strip():
+                                                        st.error("Description cannot be blank.")
+                                                    else:
+                                                        new_dt_s = ed_ev_dt.strftime("%Y-%m-%d")
+                                                        new_inst_s = ed_ev_inst.strip() if ed_ev_inst.strip() else "-- None --"
+                                                        conn = get_db_connection()
+                                                        try:
+                                                            c = conn.cursor()
+                                                            c.execute(
+                                                                "UPDATE Station_Events SET Target_Date=%s, Event_Type=%s, Description=%s, Start_Time=%s, End_Time=%s, Instructor=%s WHERE id=%s",
+                                                                (new_dt_s, ed_ev_type, ed_ev_desc.strip(), ed_ev_s.strip(), ed_ev_e.strip(), new_inst_s, int(ev['id']))
+                                                            )
+                                                            log_audit_event(c, "Event Edited", new_dt_s, f"Edited {ed_ev_type}: {ed_ev_desc.strip()} (Instructor: {new_inst_s})")
+                                                            conn.commit()
+                                                        finally:
+                                                            conn.close()
+                                                        st.rerun()
+
+                                            if st.button("🗑️ Cancel Event", key=f"del_ev_cal_{ev['id']}", use_container_width=True):
                                                 conn = get_db_connection()
                                                 try:
                                                     c = conn.cursor()
-                                                    c.execute("DELETE FROM Station_Events WHERE id = %s", (ev['id'],))
-                                                    log_audit_event(c, "Event Deleted", date_str, f"Deleted {ev['event_type']}: {ev['description']} ({ev['start_time']}-{ev['end_time']})")
+                                                    c.execute("DELETE FROM Station_Events WHERE id = %s", (int(ev['id']),))
+                                                    log_audit_event(c, "Event Deleted", date_str, f"Deleted {ev['event_type']}: {ev['description']}")
                                                     conn.commit()
                                                 finally:
                                                     conn.close()
@@ -4679,33 +5083,35 @@ elif selected_page == "📆 Training & Events":
                 with st.form("event_form", clear_on_submit=True):
                     st.markdown("#### 📝 Add New Event")
                     e_date = st.date_input("Event Date", value=target_date)
-                    e_type = st.selectbox("Event Type", ["Training", "Meeting", "Inspection", "Important Event", "Other"])
+                    e_type = st.selectbox("Event Type", EVENT_TYPE_OPTIONS)
 
                     instructor_cands = sorted(list(set(on_duty_dropdown_list).union(admin_names)))
                     e_instructor = st.selectbox("Instructor (if applicable)", ["-- None --"] + instructor_cands)
+                    e_instructor_custom = st.text_input("OR Custom Instructor Name / Title (Optional)", placeholder="e.g., AC McNamara (Chief of Training)")
 
-                    e_desc = st.text_input("Description (Required)", placeholder="e.g., Live Fire Training, Chief's Meeting...")
+                    e_desc = st.text_input("Description (Required)", placeholder="e.g., Live Fire Training, OI 32-01, Bldg. 820...")
                     t_col1, t_col2 = st.columns(2)
-                    e_start = t_col1.text_input("Start Time (e.g., 0900)", "0900")
-                    e_end = t_col2.text_input("End Time (e.g., 1100)", "1100")
+                    e_start = t_col1.text_input("Start Time (Optional, e.g., 0900)", "")
+                    e_end = t_col2.text_input("End Time (Optional, e.g., 1100)", "")
 
                     if st.form_submit_button("Save Event", type="primary"):
                         if not e_desc.strip():
                             st.error("Please enter a description.")
                         else:
+                            final_inst = e_instructor_custom.strip() if e_instructor_custom.strip() else e_instructor
                             conn = get_db_connection()
                             try:
                                 c = conn.cursor()
                                 c.execute(
                                     "INSERT INTO Station_Events (Target_Date, Event_Type, Description, Start_Time, End_Time, Instructor) VALUES (%s, %s, %s, %s, %s, %s)",
-                                    (e_date.strftime("%Y-%m-%d"), e_type, e_desc, e_start, e_end, e_instructor)
+                                    (e_date.strftime("%Y-%m-%d"), e_type, e_desc.strip(), e_start.strip(), e_end.strip(), final_inst)
                                 )
-                                log_audit_event(c, "Event Added", e_date.strftime("%Y-%m-%d"), f"Added {e_type}: {e_desc} ({e_start}-{e_end}, Instructor: {e_instructor})")
+                                log_audit_event(c, "Event Added", e_date.strftime("%Y-%m-%d"), f"Added {e_type}: {e_desc.strip()} ({format_event_time_span(e_start, e_end) or 'Flexible'}, Instructor: {final_inst})")
                                 conn.commit()
                             finally:
                                 conn.close()
                             st.success("Event added!")
-                            time.sleep(1)
+                            time.sleep(0.8)
                             st.rerun()
             with ev_col2:
                 st.markdown(f"#### **Events on {target_date_str}:**")
@@ -4716,22 +5122,179 @@ elif selected_page == "📆 Training & Events":
                     for _, ev in day_events.iterrows():
                         with st.container(border=True):
                             cols = st.columns([4, 1])
-                            cols[0].markdown(f"**{ev['event_type']}**: {ev['description']} ({ev['start_time']}-{ev['end_time']})")
+                            ev_icon = get_event_icon(ev['event_type'])
+                            t_span_disp = format_event_time_span(ev.get('start_time'), ev.get('end_time'))
+                            t_suffix = f" ({t_span_disp})" if t_span_disp else ""
+                            cols[0].markdown(f"{ev_icon} **{ev['event_type']}**: {ev['description']}{t_suffix}")
 
                             instructor_val = ev.get('instructor')
-                            if pd.notna(instructor_val) and instructor_val not in ["", "-- None --"]:
+                            if pd.notna(instructor_val) and str(instructor_val).strip() not in ["", "-- None --", "-"]:
                                 cols[0].caption(f"👨‍🏫 **Instructor:** {instructor_val}")
 
                             if cols[1].button("🗑", key=f"del_ev_list_{ev['id']}", use_container_width=True):
                                 conn = get_db_connection()
                                 try:
                                     c = conn.cursor()
-                                    c.execute("DELETE FROM Station_Events WHERE id = %s", (ev['id'],))
-                                    log_audit_event(c, "Event Deleted", target_date_str, f"Deleted {ev['event_type']}: {ev['description']} ({ev['start_time']}-{ev['end_time']})")
+                                    c.execute("DELETE FROM Station_Events WHERE id = %s", (int(ev['id']),))
+                                    log_audit_event(c, "Event Deleted", target_date_str, f"Deleted {ev['event_type']}: {ev['description']}")
                                     conn.commit()
                                 finally:
                                     conn.close()
                                 st.rerun()
+
+    if tab_ev_import is not None:
+        with tab_ev_import:
+            st.markdown("#### 📥 Bulk Import Training, OI Reviews & Base Building Classes")
+            st.caption("Upload a Rickenbacker Training Schedule Excel file (`.xlsx`) or use the 1-Click 2027 B-Shift preload below. Multi-topic days are automatically split into individual classes paired with their assigned instructor, and duplicate entries are safely skipped.")
+
+            imp_col1, imp_col2 = st.columns([1, 1.15])
+
+            with imp_col1:
+                with st.container(border=True):
+                    st.markdown("##### 🚀 1-Click Preload: 2027 B-Shift Schedule (166 Events)")
+                    st.markdown(
+                        "- **82** Monthly Training & Exercise sessions (`📚 Training`)  \n"
+                        "- **42** Operating Instructions (`📘 OI Review`)  \n"
+                        "- **42** Base Building Classes (`🏢 Building Familiarization`)  \n"
+                        "- December buffer days (`2027-12-23` & `2027-12-29`) are **skipped**"
+                    )
+                    pt_c1, pt_c2 = st.columns(2)
+                    pre_start = pt_c1.text_input("Default Start Time (Optional)", value="", placeholder="Leave blank for flexible", key="pre_imp_s")
+                    pre_end = pt_c2.text_input("Default End Time (Optional)", value="", placeholder="Leave blank for flexible", key="pre_imp_e")
+                    replace_existing_2027 = st.checkbox(
+                        "Replace any existing 2027 B-Shift Training / OI / Building entries first",
+                        value=False,
+                        help="Leave unchecked to safely append while skipping exact duplicates."
+                    )
+
+                    if st.button("📥 Import All 166 B-Shift 2027 Events", type="primary", use_container_width=True):
+                        conn = get_db_connection()
+                        try:
+                            c = conn.cursor()
+                            if replace_existing_2027:
+                                b_dates_2027 = sorted(list({e[0] for e in B_SHIFT_2027_TRAINING_EVENTS}))
+                                c.execute(
+                                    "DELETE FROM Station_Events WHERE Target_Date = ANY(%s) AND Event_Type IN ('Training', 'OI Review', 'Building Familiarization')",
+                                    (b_dates_2027,)
+                                )
+                            c.execute("SELECT Target_Date, Event_Type, Description FROM Station_Events")
+                            existing_keys = {(str(r[0]).strip(), str(r[1]).strip(), str(r[2]).strip()) for r in c.fetchall()}
+
+                            to_insert = []
+                            skipped_dupes = 0
+                            for dt_s, ev_t, desc_s, inst_s in B_SHIFT_2027_TRAINING_EVENTS:
+                                key = (dt_s, ev_t, desc_s)
+                                if key in existing_keys:
+                                    skipped_dupes += 1
+                                    continue
+                                to_insert.append((dt_s, ev_t, desc_s, pre_start.strip(), pre_end.strip(), inst_s))
+                                existing_keys.add(key)
+
+                            if to_insert:
+                                c.executemany(
+                                    "INSERT INTO Station_Events (Target_Date, Event_Type, Description, Start_Time, End_Time, Instructor) VALUES (%s, %s, %s, %s, %s, %s)",
+                                    to_insert
+                                )
+                            log_audit_event(
+                                c,
+                                "Training Schedule Imported",
+                                "2027-01-01 to 2027-12-31",
+                                f"Imported {len(to_insert)} B-Shift 2027 training/OI/building events ({skipped_dupes} duplicates skipped)"
+                            )
+                            conn.commit()
+                        finally:
+                            conn.close()
+                        st.success(f"✅ Imported **{len(to_insert)}** events into the Training Calendar! ({skipped_dupes} duplicates skipped)")
+                        time.sleep(1.5)
+                        st.rerun()
+
+                with st.expander("👀 Preview Built-In 2027 B-Shift Schedule (166 Events)"):
+                    pre_df = pd.DataFrame(
+                        B_SHIFT_2027_TRAINING_EVENTS,
+                        columns=["Date", "Event Type", "Description", "Instructor"]
+                    )
+                    st.dataframe(pre_df, use_container_width=True, hide_index=True, height=340)
+
+            with imp_col2:
+                with st.container(border=True):
+                    st.markdown("##### 📄 Upload Any Shift Training Schedule (`.xlsx`)")
+                    st.caption("Upload an updated B-Shift schedule or an A-Shift / C-Shift / future-year Excel workbook using the same first-tab layout.")
+                    up_sched_file = st.file_uploader("Upload Training Schedule Excel File", type=["xlsx"], key="train_sched_xlsx_up")
+                    ut_c1, ut_c2 = st.columns(2)
+                    up_def_start = ut_c1.text_input("Default Start Time (Optional)", value="", placeholder="Blank = flexible", key="up_imp_s")
+                    up_def_end = ut_c2.text_input("Default End Time (Optional)", value="", placeholder="Blank = flexible", key="up_imp_e")
+                    up_inc_buf = st.checkbox("Include Make-Up / Holiday Buffer Days", value=False, key="up_inc_buf")
+
+                    if up_sched_file is not None:
+                        try:
+                            xls_up = pd.ExcelFile(up_sched_file)
+                            sel_sheet = st.selectbox("Select Worksheet Tab", xls_up.sheet_names, index=0, key="up_sched_sheet")
+                            raw_up_df = pd.read_excel(xls_up, sheet_name=sel_sheet)
+                            parsed_up_events = parse_training_schedule_dataframe(
+                                raw_up_df,
+                                default_start=up_def_start.strip(),
+                                default_end=up_def_end.strip(),
+                                include_buffer_days=up_inc_buf
+                            )
+                            if not parsed_up_events:
+                                st.warning("No dated training, OI, or building events were detected on this tab.")
+                            else:
+                                prev_up_df = pd.DataFrame(
+                                    parsed_up_events,
+                                    columns=["Date", "Event Type", "Description", "Start Time", "End Time", "Instructor"]
+                                )
+                                st.success(f"Detected **{len(prev_up_df)}** events ready to import.")
+                                st.dataframe(prev_up_df, use_container_width=True, hide_index=True, height=260)
+
+                                up_replace_dates = st.checkbox(
+                                    "Replace existing Training / OI / Building entries on these exact dates before importing",
+                                    value=False,
+                                    key="up_rep_dates"
+                                )
+                                if st.button(f"📥 Commit {len(parsed_up_events)} Events to Training Calendar", type="primary", use_container_width=True):
+                                    conn = get_db_connection()
+                                    try:
+                                        c = conn.cursor()
+                                        if up_replace_dates:
+                                            up_dates = sorted(list({e[0] for e in parsed_up_events}))
+                                            c.execute(
+                                                "DELETE FROM Station_Events WHERE Target_Date = ANY(%s) AND Event_Type IN ('Training', 'OI Review', 'Building Familiarization')",
+                                                (up_dates,)
+                                            )
+                                        c.execute("SELECT Target_Date, Event_Type, Description FROM Station_Events")
+                                        ex_keys = {(str(r[0]).strip(), str(r[1]).strip(), str(r[2]).strip()) for r in c.fetchall()}
+
+                                        ins_rows = []
+                                        sk_cnt = 0
+                                        for row_ev in parsed_up_events:
+                                            k = (row_ev[0], row_ev[1], row_ev[2])
+                                            if k in ex_keys:
+                                                sk_cnt += 1
+                                                continue
+                                            ins_rows.append(row_ev)
+                                            ex_keys.add(k)
+
+                                        if ins_rows:
+                                            c.executemany(
+                                                "INSERT INTO Station_Events (Target_Date, Event_Type, Description, Start_Time, End_Time, Instructor) VALUES (%s, %s, %s, %s, %s, %s)",
+                                                ins_rows
+                                            )
+                                        min_d = min(e[0] for e in parsed_up_events)
+                                        max_d = max(e[0] for e in parsed_up_events)
+                                        log_audit_event(
+                                            c,
+                                            "Training Schedule Imported",
+                                            f"{min_d} to {max_d}",
+                                            f"Imported {len(ins_rows)} events from '{up_sched_file.name}' tab '{sel_sheet}' ({sk_cnt} duplicates skipped)"
+                                        )
+                                        conn.commit()
+                                    finally:
+                                        conn.close()
+                                    st.success(f"✅ Imported **{len(ins_rows)}** events from `{up_sched_file.name}`! ({sk_cnt} duplicates skipped)")
+                                    time.sleep(1.5)
+                                    st.rerun()
+                        except Exception as xls_err:
+                            st.error(f"Could not read Excel schedule: {xls_err}")
 
 # ==========================================
 # PAGE 5: SEAT STATISTICS
