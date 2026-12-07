@@ -1,4 +1,4 @@
-# Rickenbacker Fire Department Management (v17)
+# Rickenbacker Fire Department Management (v18)
 import streamlit as st
 import psycopg2
 import pandas as pd
@@ -955,9 +955,89 @@ def watch_overlaps_leave(watch_period_str, start_time, end_time, total_hours):
     return True
 
 
+def override_overlaps_leave(ov_period, seat_rows, start_time, end_time, total_hours):
+    """
+    Returns True if a Manual_Overrides entry (`ov_period`) overlaps with a leave entry.
+    - Full 24h leave always overlaps every lock on that date.
+    - Partial leave unlocks FULL locks and any AM/PM/SEG lock whose working window overlaps the leave window,
+      while preserving non-overlapping split coverage segments (e.g., working 1500-0400 before 0400-0700 leave).
+    """
+    try:
+        hrs_val = float(total_hours)
+    except Exception:
+        hrs_val = 24.0
+    if hrs_val >= 24.0:
+        return True
+
+    per = str(ov_period or "FULL").strip().upper()
+    if per == "FULL":
+        return True
+
+    try:
+        l_s = time_to_shift_hr(start_time)
+        l_e = time_to_shift_hr(end_time)
+        if l_e <= l_s:
+            l_e = min(24.0, l_s + hrs_val) if hrs_val > 0 else 24.0
+    except Exception:
+        return True
+
+    if per == "AM":
+        return max(l_s, 0.0) < min(l_e, 8.0)
+    if per == "PM":
+        return max(l_s, 8.0) < min(l_e, 24.0)
+
+    if per.startswith("SEG:"):
+        parts = per.split(":")
+        try:
+            my_seq = int(parts[1])
+        except Exception:
+            my_seq = 1
+        my_tok = parts[2] if len(parts) > 2 else ("0700" if my_seq == 1 else "AUTO")
+
+        # Build ordered segment list for this seat so we know when this segment starts and ends
+        seg_entries = []
+        for _, _, _, r_per in seat_rows:
+            rp = str(r_per or "").strip().upper()
+            if rp.startswith("SEG:"):
+                rp_parts = rp.split(":")
+                try:
+                    r_seq = int(rp_parts[1])
+                except Exception:
+                    r_seq = 1
+                r_tok = rp_parts[2] if len(rp_parts) > 2 else ("0700" if r_seq == 1 else "AUTO")
+                seg_entries.append((r_seq, r_tok))
+        seg_entries.sort(key=lambda x: x[0])
+
+        # Determine segment start hour
+        if my_seq == 1:
+            seg_s = 0.0
+        elif my_tok != "AUTO":
+            seg_s = time_to_shift_hr(my_tok)
+        else:
+            seg_s = 8.0 if my_seq == 2 else 16.0
+
+        # Determine segment end hour from the next segment on the same seat
+        next_segs = [se for se in seg_entries if se[0] > my_seq]
+        if next_segs:
+            nxt_tok = next_segs[0][1]
+            if nxt_tok != "AUTO":
+                seg_e = time_to_shift_hr(nxt_tok)
+            else:
+                # If the next segment is Auto and starts when this person's leave begins, assume handoff at l_s
+                seg_e = l_s if l_s > seg_s else 24.0
+        else:
+            seg_e = 24.0
+
+        if seg_e <= seg_s:
+            return False
+        return max(l_s, seg_s) < min(l_e, seg_e)
+
+    return True
+
+
 def unlock_seats_for_leave(cur, date_str_val, person_name, start_time="0700", end_time="0700", total_hours=24.0):
     """
-    Automatically unlocks any Manual_Overrides seat locks (defaulting them back to Auto)
+    Automatically unlocks any overlapping Manual_Overrides seat locks (defaulting them back to Auto)
     and clears any overlapping ARO_Watch assignments for `person_name` on `date_str_val`
     when leave is logged or updated. Returns (unlocked_seats_list, cleared_watches_list).
     """
@@ -967,14 +1047,21 @@ def unlock_seats_for_leave(cur, date_str_val, person_name, start_time="0700", en
 
     unlocked_seats = []
     cur.execute(
-        "SELECT id, Name, Seat FROM Manual_Overrides WHERE Target_Date = %s",
+        "SELECT id, Name, Seat, Period FROM Manual_Overrides WHERE Target_Date = %s",
         (date_str_val,)
     )
-    for ov_id, ov_name, ov_seat in cur.fetchall():
+    all_day_ovs = cur.fetchall()
+    ovs_by_seat = {}
+    for row in all_day_ovs:
+        ovs_by_seat.setdefault(str(row[2]), []).append(row)
+
+    for ov_id, ov_name, ov_seat, ov_per in all_day_ovs:
         if clean_display_name(ov_name) == clean_p:
-            cur.execute("DELETE FROM Manual_Overrides WHERE id = %s", (ov_id,))
-            seat_lbl = "Admin Crew Addition" if str(ov_seat).startswith("ADMIN_CREW") else str(ov_seat)
-            unlocked_seats.append(seat_lbl)
+            seat_rows = ovs_by_seat.get(str(ov_seat), [])
+            if override_overlaps_leave(ov_per, seat_rows, start_time, end_time, total_hours):
+                cur.execute("DELETE FROM Manual_Overrides WHERE id = %s", (ov_id,))
+                seat_lbl = "Admin Crew Addition" if str(ov_seat).startswith("ADMIN_CREW") else str(ov_seat)
+                unlocked_seats.append(seat_lbl)
 
     cleared_watches = []
     cur.execute(
@@ -1935,13 +2022,27 @@ while len(am_crew) < 9 and len(admin_am) > 0:
 while len(pm_crew) < 9 and len(admin_pm) > 0:
     pm_crew.append(admin_pm.pop(0))
 
-# Auto-unlock any stale seat locks or overlapping ARO watches for personnel who are on leave on target_date
+# Auto-unlock any stale seat locks for FULL-DAY leave (24h absent) or overlapping ARO watches on target_date
+full_day_leave_names_today = leaves_am.intersection(leaves_pm)
 any_leave_names_today = leaves_am.union(leaves_pm)
 if any_leave_names_today:
-    stale_ov_present = (
-        not overrides_df.empty
-        and overrides_df['name'].apply(clean_display_name).isin(any_leave_names_today).any()
-    )
+    stale_ov_ids_to_drop = set()
+    if not overrides_df.empty and not leave_df.empty:
+        ov_tuples_today = [
+            (r['id'], r['name'], r['seat'], r.get('period') or 'FULL')
+            for _, r in overrides_df.iterrows()
+        ]
+        ov_by_seat_today = {}
+        for ot_row in ov_tuples_today:
+            ov_by_seat_today.setdefault(str(ot_row[2]), []).append(ot_row)
+        for ov_id, ov_name, ov_seat, ov_per in ov_tuples_today:
+            c_ov_n = clean_display_name(ov_name)
+            p_l_rows = leave_df[leave_df['name'].apply(clean_display_name) == c_ov_n]
+            for _, l_row in p_l_rows.iterrows():
+                if override_overlaps_leave(ov_per, ov_by_seat_today.get(str(ov_seat), []), l_row['start_time'], l_row['end_time'], l_row['total_hours']):
+                    stale_ov_ids_to_drop.add(ov_id)
+                    break
+
     stale_watch_present = False
     if not aro_watch_df.empty and not leave_df.empty:
         for _, w_row in aro_watch_df.iterrows():
@@ -1954,7 +2055,7 @@ if any_leave_names_today:
             if stale_watch_present:
                 break
 
-    if stale_ov_present or stale_watch_present:
+    if stale_ov_ids_to_drop or stale_watch_present:
         conn_lc = get_db_connection()
         try:
             with conn_lc.cursor() as c_lc:
@@ -1971,15 +2072,11 @@ if any_leave_names_today:
         finally:
             conn_lc.close()
 
-        # Refresh in-memory overrides & watches so today's roster immediately defaults unlocked seats to Auto
-        if not overrides_df.empty:
-            overrides_df = overrides_df[~overrides_df['name'].apply(clean_display_name).isin(any_leave_names_today)].copy()
-        if not all_overrides_df.empty:
-            drop_mask = (
-                (all_overrides_df['target_date'] == target_date_str)
-                & (all_overrides_df['name'].apply(clean_display_name).isin(any_leave_names_today))
-            )
-            all_overrides_df = all_overrides_df[~drop_mask].copy()
+        # Refresh in-memory overrides & watches so only truly conflicting locks are removed
+        if not overrides_df.empty and stale_ov_ids_to_drop:
+            overrides_df = overrides_df[~overrides_df['id'].isin(stale_ov_ids_to_drop)].copy()
+        if not all_overrides_df.empty and stale_ov_ids_to_drop:
+            all_overrides_df = all_overrides_df[~all_overrides_df['id'].isin(stale_ov_ids_to_drop)].copy()
         if not aro_watch_df.empty and not leave_df.empty:
             keep_watch_ids = []
             for _, w_row in aro_watch_df.iterrows():
@@ -2803,6 +2900,20 @@ def resolve_seat_chain_for_date(rig, pos, am_r_local, pm_r_local, segs_map_local
             chain.append((curr_disp, sw_t))
             prev_shift_hr = time_to_shift_hr(sw_t)
         return chain
+
+    # If this is a cross-staffed rig (Crash truck or Tanker) without its own explicit override,
+    # inherit any 3+ person chain from the primary seat (E-221 / R-221) it cross-staffs!
+    if segs_map_local and (rig in CROSS_STAFF_RIGS or rig in temp_rigs):
+        for p_seat_key, p_segs in segs_map_local.items():
+            if len(p_segs) >= 3 and " | " in p_seat_key and not is_cross_staff_seat(p_seat_key):
+                p_rig, p_pos = p_seat_key.split(" | ", 1)
+                p_am = am_r_local.get(p_rig, {}).get(p_pos, "") or "VACANT"
+                p_pm = pm_r_local.get(p_rig, {}).get(p_pos, "") or "VACANT"
+                if clean_display_name(p_am) == clean_display_name(am_n) and clean_display_name(p_pm) == clean_display_name(pm_n):
+                    return resolve_seat_chain_for_date(
+                        p_rig, p_pos, am_r_local, pm_r_local, segs_map_local,
+                        date_str_local, ot_df_local, trades_df_local, leave_df_local
+                    )
 
     if am_n == pm_n:
         return [(am_n, "0700")]
