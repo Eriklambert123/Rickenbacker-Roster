@@ -1,6 +1,7 @@
-# Rickenbacker Fire Department Management (v19)
+# Rickenbacker Fire Department Management (v20 - Complete Release)
 import streamlit as st
 import psycopg2
+from psycopg2 import pool as pg_pool
 import pandas as pd
 import datetime
 import calendar
@@ -9,6 +10,9 @@ import io
 import copy
 import itertools
 import re
+import hashlib
+import hmac
+import secrets
 import warnings
 from zoneinfo import ZoneInfo
 
@@ -23,26 +27,79 @@ st.set_page_config(
     initial_sidebar_state="expanded"
 )
 
-# 🛑 Streamlit Cloud Secrets
+# 🛑 Streamlit Cloud Secrets (No hardcoded plaintext PIN fallback)
 DB_URI = st.secrets["DB_URI"]
-ADMIN_PIN = st.secrets.get("ADMIN_PIN", "2026")
+ADMIN_PIN = str(st.secrets.get("ADMIN_PIN", "") or "").strip()
+
+PBKDF2_PREFIX = "pbkdf2_sha256$"
+PBKDF2_ITERATIONS = 200000
+MAX_PIN_ATTEMPTS = 5
+PIN_LOCKOUT_SECONDS = 300
+
+
+def is_hashed_pin(stored_val):
+    return str(stored_val or "").strip().startswith(PBKDF2_PREFIX)
+
+
+def hash_pin(plain_pin):
+    clean = str(plain_pin or "").strip()
+    salt = secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", clean.encode("utf-8"), salt.encode("utf-8"), PBKDF2_ITERATIONS)
+    return f"{PBKDF2_PREFIX}{PBKDF2_ITERATIONS}${salt}${dk.hex()}"
+
+
+def verify_pin(plain_pin, stored_val):
+    clean = str(plain_pin or "").strip()
+    stored = str(stored_val or "").strip()
+    if not clean or not stored:
+        return False
+    if is_hashed_pin(stored):
+        try:
+            _, iter_str, salt, hex_hash = stored.split("$", 3)
+            dk = hashlib.pbkdf2_hmac("sha256", clean.encode("utf-8"), salt.encode("utf-8"), int(iter_str))
+            return hmac.compare_digest(dk.hex(), hex_hash)
+        except Exception:
+            return False
+    return hmac.compare_digest(clean, stored)
+
+
+def pin_already_in_use(candidate_pin, pin_values_list):
+    clean = str(candidate_pin or "").strip()
+    if not clean:
+        return False
+    for existing_val in pin_values_list:
+        if verify_pin(clean, existing_val):
+            return True
+    return False
+
+
+# Streamlit Fragment decorator with graceful fallback for older Streamlit versions (<1.33)
+_ui_fragment = getattr(st, "fragment", getattr(st, "experimental_fragment", lambda fn: fn))
+
+
+def trigger_full_rerun():
+    """Triggers a full-app rerun from inside an @st.fragment so outer roster cards and summary tables refresh immediately."""
+    try:
+        st.rerun(scope="app")
+    except TypeError:
+        st.rerun()
 
 # CSS: Top padding adjusted, enlarged radio buttons
 st.markdown("""
 <style>
-.block-container { 
-    padding-top: 2rem !important; 
+.block-container {
+    padding-top: 2rem !important;
 }
 [data-testid="column"] { padding: 0 0.3rem !important; }
 [data-testid="stVerticalBlockBorderWrapper"] > div { padding: 0.5rem !important; }
 
 /* Popover list density */
 [data-testid="stPopover"] button { padding: 4px 6px !important; min-height: auto !important; height: auto !important; }
-[data-testid="stPopover"] button p { 
-    font-size: 0.82rem !important; 
-    white-space: normal !important; 
-    line-height: 1.2 !important; 
-    margin: 0 !important; 
+[data-testid="stPopover"] button p {
+    font-size: 0.82rem !important;
+    white-space: normal !important;
+    line-height: 1.2 !important;
+    margin: 0 !important;
 }
 hr { margin: 0.8em 0 !important; }
 
@@ -721,7 +778,7 @@ def sync_personnel_certifications(conn, records=None):
     if records is None:
         records = MASTER_CERT_DATA
 
-    df_p = pd.read_sql("SELECT Name, Shift, Hire_Date FROM Personnel", conn)
+    df_p = pd.read_sql("SELECT id, Name, Shift, Hire_Date FROM Personnel", conn)
     if df_p.empty:
         return 0
 
@@ -730,6 +787,7 @@ def sync_personnel_certifications(conn, records=None):
 
     with conn.cursor() as c:
         for _, row in df_p.iterrows():
+            p_id = int(row['id'])
             db_name = row['name']
             db_shift = row.get('shift', '')
             curr_hire = row.get('hire_date', '2020-01-01')
@@ -756,7 +814,7 @@ def sync_personnel_certifications(conn, records=None):
                     Officer_2 = %s,
                     Officer_3 = %s,
                     Officer_4 = %s
-                WHERE Name = %s AND Shift = %s""",
+                WHERE id = %s""",
                 (
                     new_hire,
                     bool(matched["emr"]),
@@ -772,8 +830,7 @@ def sync_personnel_certifications(conn, records=None):
                     bool(matched["officer_2"]),
                     bool(matched["officer_3"]),
                     bool(matched["officer_4"]),
-                    db_name,
-                    db_shift
+                    p_id
                 )
             )
             updated_count += 1
@@ -781,8 +838,112 @@ def sync_personnel_certifications(conn, records=None):
     conn.commit()
     return updated_count
 
+
+def invalidate_app_caches():
+    """Clears all @st.cache_data caches and bumps the in-session forecast version so UI sees DB writes immediately."""
+    try:
+        st.cache_data.clear()
+    except Exception:
+        pass
+    try:
+        st.session_state["_data_cache_rev"] = st.session_state.get("_data_cache_rev", 0) + 1
+        st.session_state.pop("_forecast_cache", None)
+    except Exception:
+        pass
+
+
+class _PooledConnectionProxy:
+    """Wraps a psycopg2 connection so `.close()` returns it cleanly to the ThreadedConnectionPool and `.commit()` invalidates stale caches."""
+    def __init__(self, raw_conn, parent_pool, clear_cache_on_commit=True):
+        self._conn = raw_conn
+        self._pool = parent_pool
+        self._returned = False
+        self._clear_cache = clear_cache_on_commit
+
+    def cursor(self, *args, **kwargs):
+        return self._conn.cursor(*args, **kwargs)
+
+    def commit(self):
+        res = self._conn.commit()
+        if self._clear_cache:
+            invalidate_app_caches()
+        return res
+
+    def rollback(self):
+        return self._conn.rollback()
+
+    def close(self):
+        if self._returned:
+            return
+        self._returned = True
+        if self._pool is None:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            return
+        try:
+            if getattr(self._conn, "closed", 1) == 0:
+                self._conn.rollback()
+                self._pool.putconn(self._conn)
+            else:
+                self._pool.putconn(self._conn, close=True)
+        except Exception:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if exc_type is not None:
+            try:
+                self._conn.rollback()
+            except Exception:
+                pass
+        self.close()
+        return False
+
+
+@st.cache_resource
+def _get_pg_pool():
+    return pg_pool.ThreadedConnectionPool(
+        minconn=1,
+        maxconn=5,
+        dsn=DB_URI,
+        keepalives=1,
+        keepalives_idle=30,
+        keepalives_interval=10,
+        keepalives_count=5
+    )
+
+
 def get_db_connection():
-    return psycopg2.connect(DB_URI)
+    """Fetches a live, health-checked Postgres connection from the cached pool (eliminates per-query SSL handshake overhead)."""
+    try:
+        pool_obj = _get_pg_pool()
+        raw_conn = pool_obj.getconn()
+        try:
+            if getattr(raw_conn, "closed", 1) != 0:
+                raise psycopg2.InterfaceError("Stale pooled connection")
+            with raw_conn.cursor() as hc_cur:
+                hc_cur.execute("SELECT 1")
+            raw_conn.rollback()
+            return _PooledConnectionProxy(raw_conn, pool_obj)
+        except Exception:
+            try:
+                pool_obj.putconn(raw_conn, close=True)
+            except Exception:
+                pass
+            fresh_conn = pool_obj.getconn()
+            return _PooledConnectionProxy(fresh_conn, pool_obj)
+    except Exception:
+        return _PooledConnectionProxy(psycopg2.connect(DB_URI), None)
 
 
 # --- AUTO SHIFT-UP ENGINE ---
@@ -798,24 +959,24 @@ def recalculate_ff_seniority():
             df_rec['tie_breaker'] = pd.to_numeric(df_rec['tie_breaker'], errors='coerce').fillna(9999).astype(int)
 
         ffs = df_rec[df_rec['seniority'] > 10].copy()
-        ffs = ffs.sort_values(by=['hire_date', 'tie_breaker', 'seniority'], ascending=[True, True, True])
+        ffs = ffs.sort_values(by=['hire_date', 'tie_breaker', 'seniority', 'id'], ascending=[True, True, True, True])
 
         updates = []
         current_sen = 11
         for _, row in ffs.iterrows():
-            updates.append((current_sen, row['name']))
+            updates.append((current_sen, int(row['id'])))
             current_sen += 1
 
         if updates:
             with conn_rec.cursor() as cur:
-                cur.executemany("UPDATE Personnel SET Seniority = %s WHERE Name = %s", updates)
+                cur.executemany("UPDATE Personnel SET Seniority = %s WHERE id = %s", updates)
             conn_rec.commit()
     finally:
         conn_rec.close()
 
 
 @st.cache_resource
-def init_db(_schema_v=12):
+def init_db(_schema_v=14):
     conn = get_db_connection()
     try:
         with conn.cursor() as c:
@@ -833,6 +994,7 @@ def init_db(_schema_v=12):
                 id SERIAL PRIMARY KEY, Target_Date TEXT, Name TEXT, Seat TEXT, Period TEXT DEFAULT 'FULL'
             )""")
             c.execute("""CREATE TABLE IF NOT EXISTS Personnel (
+                id SERIAL PRIMARY KEY,
                 Name TEXT, Seniority INTEGER, Core_Manning BOOLEAN, Schedule TEXT, Shift TEXT,
                 Officer_1 BOOLEAN DEFAULT FALSE, Officer_2 BOOLEAN DEFAULT FALSE,
                 Officer_3 BOOLEAN DEFAULT FALSE, Officer_4 BOOLEAN DEFAULT FALSE,
@@ -866,7 +1028,18 @@ def init_db(_schema_v=12):
                 Start_Hours REAL, Hours_Applied REAL, Status TEXT
             )""")
             c.execute("""CREATE TABLE IF NOT EXISTS Apparatus (
-                Rig_Name TEXT PRIMARY KEY, Status TEXT
+                Rig_Name TEXT PRIMARY KEY, Status TEXT,
+                OOS_Start_Date TEXT DEFAULT '', OOS_End_Date TEXT DEFAULT ''
+            )""")
+            c.execute("""CREATE TABLE IF NOT EXISTS Apparatus_OOS_Log (
+                id SERIAL PRIMARY KEY,
+                Rig_Name TEXT NOT NULL,
+                Status TEXT NOT NULL,
+                Start_Date TEXT NOT NULL,
+                End_Date TEXT DEFAULT '',
+                Notes TEXT DEFAULT '',
+                Created_By TEXT DEFAULT '',
+                Created_At TEXT DEFAULT ''
             )""")
             c.execute("""CREATE TABLE IF NOT EXISTS System_Migrations (
                 Migration_Key TEXT PRIMARY KEY, Applied_At TEXT
@@ -949,10 +1122,27 @@ def init_db(_schema_v=12):
             c.execute("UPDATE Personnel SET Restriction_Note = '' WHERE Restriction_Note IS NULL")
             c.execute("ALTER TABLE Personnel ADD COLUMN IF NOT EXISTS Start_Date TEXT DEFAULT ''")
             c.execute("UPDATE Personnel SET Start_Date = '' WHERE Start_Date IS NULL")
-            try:
-                c.execute("ALTER TABLE public.Shift_Transfers ENABLE ROW LEVEL SECURITY")
-            except Exception:
-                pass
+            # Non-destructive PK migration for existing Personnel table
+            c.execute("ALTER TABLE Personnel ADD COLUMN IF NOT EXISTS id SERIAL")
+            c.execute("UPDATE Personnel SET id = DEFAULT WHERE id IS NULL")
+            c.execute("""
+                DO $$
+                BEGIN
+                    IF NOT EXISTS (
+                        SELECT 1 FROM pg_constraint
+                        WHERE conrelid = 'personnel'::regclass AND contype = 'p'
+                    ) THEN
+                        ALTER TABLE Personnel ADD PRIMARY KEY (id);
+                    END IF;
+                END
+                $$;
+            """)
+            c.execute("SELECT setval(pg_get_serial_sequence('personnel', 'id'), coalesce(max(id), 1), max(id) IS NOT null) FROM Personnel")
+            for rls_tbl in ("public.Shift_Transfers", "public.Apparatus_OOS_Log"):
+                try:
+                    c.execute(f"ALTER TABLE {rls_tbl} ENABLE ROW LEVEL SECURITY")
+                except Exception:
+                    pass
             c.execute("ALTER TABLE Manual_Overrides ADD COLUMN IF NOT EXISTS Period TEXT DEFAULT 'FULL'")
             c.execute("UPDATE Manual_Overrides SET Period = 'FULL' WHERE Period IS NULL")
 
@@ -1010,6 +1200,12 @@ def init_db(_schema_v=12):
                     ('seed_recurring_reminders_v1', get_station_timestamp_str())
                 )
 
+            # Add date-bounded columns to existing Apparatus table & migrate any currently OOS rigs safely
+            c.execute("ALTER TABLE Apparatus ADD COLUMN IF NOT EXISTS OOS_Start_Date TEXT DEFAULT ''")
+            c.execute("ALTER TABLE Apparatus ADD COLUMN IF NOT EXISTS OOS_End_Date TEXT DEFAULT ''")
+            c.execute("UPDATE Apparatus SET OOS_Start_Date = '' WHERE OOS_Start_Date IS NULL")
+            c.execute("UPDATE Apparatus SET OOS_End_Date = '' WHERE OOS_End_Date IS NULL")
+
             # Seed Default Apparatus if Blank
             c.execute("SELECT COUNT(*) FROM Apparatus")
             if c.fetchone()[0] == 0:
@@ -1019,13 +1215,43 @@ def init_db(_schema_v=12):
                 ]
                 c.executemany("INSERT INTO Apparatus (Rig_Name, Status) VALUES (%s, %s)", default_rigs)
 
-            # Seed Master Admin in Admin_Users if table is empty
-            c.execute("SELECT COUNT(*) FROM Admin_Users")
+            # One-time migration: ensure any rig currently marked OOS in Apparatus has a date-bounded Apparatus_OOS_Log entry starting today
+            c.execute("SELECT COUNT(*) FROM System_Migrations WHERE Migration_Key = 'apparatus_oos_log_v1'")
             if c.fetchone()[0] == 0:
+                today_m_str = get_station_today().strftime("%Y-%m-%d")
+                now_m_ts = get_station_timestamp_str()
+                c.execute("SELECT Rig_Name, Status, OOS_Start_Date, OOS_End_Date FROM Apparatus WHERE Status != 'In Service'")
+                for r_nm, r_st, r_sd, r_ed in c.fetchall():
+                    eff_sd = str(r_sd or "").strip() or today_m_str
+                    eff_ed = str(r_ed or "").strip()
+                    c.execute("UPDATE Apparatus SET OOS_Start_Date = %s WHERE Rig_Name = %s AND (OOS_Start_Date IS NULL OR OOS_Start_Date = '')", (eff_sd, r_nm))
+                    c.execute("SELECT COUNT(*) FROM Apparatus_OOS_Log WHERE Rig_Name = %s AND (End_Date IS NULL OR End_Date = '' OR End_Date >= %s)", (r_nm, eff_sd))
+                    if c.fetchone()[0] == 0:
+                        c.execute(
+                            "INSERT INTO Apparatus_OOS_Log (Rig_Name, Status, Start_Date, End_Date, Notes, Created_By, Created_At) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                            (r_nm, r_st, eff_sd, eff_ed, "Migrated active OOS status", "System Migration", now_m_ts)
+                        )
+                c.execute(
+                    "INSERT INTO System_Migrations (Migration_Key, Applied_At) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+                    ('apparatus_oos_log_v1', now_m_ts)
+                )
+
+            # Seed Master Admin in Admin_Users if table is empty (only if ADMIN_PIN secret is configured)
+            c.execute("SELECT COUNT(*) FROM Admin_Users")
+            if c.fetchone()[0] == 0 and ADMIN_PIN:
                 c.execute(
                     "INSERT INTO Admin_Users (Admin_Name, Pin_Code, Role, Active, Created_At) VALUES (%s, %s, %s, %s, %s)",
-                    ("Lambert (Master)", str(ADMIN_PIN).strip(), "Full Admin", True, get_station_timestamp_str())
+                    ("Lambert (Master)", hash_pin(ADMIN_PIN), "Full Admin", True, get_station_timestamp_str())
                 )
+
+            # Transparent upgrade: hash any existing plaintext PINs in Admin_Users without locking out any officer
+            c.execute("SELECT Admin_Name, Pin_Code FROM Admin_Users")
+            for adm_n, raw_p in c.fetchall():
+                if raw_p and not is_hashed_pin(raw_p):
+                    c.execute(
+                        "UPDATE Admin_Users SET Pin_Code = %s WHERE Admin_Name = %s",
+                        (hash_pin(raw_p), adm_n)
+                    )
 
             # Clean up any future-dated Position_Log rows left over from legacy manual projections
             today_cleanup_str = get_station_today().strftime("%Y-%m-%d")
@@ -1053,221 +1279,362 @@ def init_db(_schema_v=12):
 
 init_db()
 
-# Read Data & Authenticate Admin Session
-conn = get_db_connection()
-try:
-    admin_users_df = pd.read_sql("SELECT * FROM Admin_Users", conn)
-    admin_users_df.columns = [c.lower() for c in admin_users_df.columns] if not admin_users_df.empty else ["admin_name", "pin_code", "role", "active", "created_at"]
 
-    # --- SIDEBAR: INDIVIDUAL ADMIN AUTH, CONTROLS, & NAVIGATION ---
-    st.sidebar.markdown("### 🔒 System Access")
-    entered_pin = st.sidebar.text_input("Enter Individual PIN / Password", type="password")
-    clean_pin = entered_pin.strip()
+@st.cache_data(ttl=30, show_spinner=False)
+def load_admin_users_cached():
+    conn_c = get_db_connection()
+    try:
+        df = pd.read_sql("SELECT * FROM Admin_Users", conn_c)
+        df.columns = [c.lower() for c in df.columns] if not df.empty else ["admin_name", "pin_code", "role", "active", "created_at"]
+        return df
+    finally:
+        conn_c.close()
 
+
+@st.cache_data(ttl=30, show_spinner=False)
+def load_core_station_data_cached(station_today_str_key):
+    """
+    Loads all core operational tables once per 30-second TTL (or until any DB commit invalidates the cache)
+    instead of running 16+ full-table SQL queries and redundant DELETE writes on every single click.
+    Also applies any due shift transfers or expired OOS statuses once when detected.
+    """
+    conn_c = get_db_connection()
+    try:
+        shift_tr_df = pd.read_sql("SELECT * FROM Shift_Transfers ORDER BY Effective_Date ASC, id ASC", conn_c)
+        shift_tr_df.columns = [c.lower() for c in shift_tr_df.columns] if not shift_tr_df.empty else ["id", "name", "old_shift", "new_shift", "old_schedule", "new_schedule", "effective_date", "applied", "notes", "created_by", "created_at"]
+
+        did_housekeeping_write = False
+        if not shift_tr_df.empty:
+            due_trs = shift_tr_df[
+                (shift_tr_df['applied'] == False)
+                & (shift_tr_df['effective_date'].astype(str) <= station_today_str_key)
+            ]
+            if not due_trs.empty:
+                with conn_c.cursor() as c_tr:
+                    for _, tr in due_trs.iterrows():
+                        tr_name = str(tr['name']).strip()
+                        tr_new_shift = str(tr['new_shift']).strip()
+                        tr_new_sched = str(tr['new_schedule']).strip()
+                        tr_old_shift = str(tr.get('old_shift', '') or '').strip()
+                        tr_eff = str(tr['effective_date']).strip()
+                        c_tr.execute("UPDATE Personnel SET Shift = %s, Schedule = %s WHERE Name = %s", (tr_new_shift, tr_new_sched, tr_name))
+                        if tr_new_shift in ("A", "B", "C"):
+                            c_tr.execute("UPDATE Overtime_Buckets SET Shift = %s WHERE Name = %s", (tr_new_shift, tr_name))
+                        c_tr.execute("UPDATE Shift_Transfers SET Applied = TRUE WHERE id = %s", (int(tr['id']),))
+                        c_tr.execute(
+                            "INSERT INTO Audit_Log (Timestamp_ET, Admin_Name, Action_Type, Target_Date, Details) VALUES (%s, %s, %s, %s, %s)",
+                            (
+                                get_station_timestamp_str(),
+                                "System Auto-Transfer",
+                                "Scheduled Shift Transfer Applied",
+                                tr_eff,
+                                f"{tr_name} permanently moved from {tr_old_shift}-Shift to {tr_new_shift}-Shift (effective {tr_eff})"
+                            )
+                        )
+                did_housekeeping_write = True
+
+        app_df_c = pd.read_sql("SELECT * FROM Apparatus", conn_c)
+        app_df_c.columns = [c.lower() for c in app_df_c.columns]
+        app_df_c['oos_start_date'] = app_df_c['oos_start_date'].fillna('').astype(str).str.strip() if 'oos_start_date' in app_df_c.columns else ''
+        app_df_c['oos_end_date'] = app_df_c['oos_end_date'].fillna('').astype(str).str.strip() if 'oos_end_date' in app_df_c.columns else ''
+
+        exp_rigs = app_df_c[
+            (app_df_c['status'] != 'In Service')
+            & (app_df_c['oos_end_date'] != '')
+            & (app_df_c['oos_end_date'] < station_today_str_key)
+        ]
+        if not exp_rigs.empty:
+            with conn_c.cursor() as c_exp:
+                for _, exp_r in exp_rigs.iterrows():
+                    c_exp.execute(
+                        "UPDATE Apparatus SET Status = 'In Service', OOS_Start_Date = '', OOS_End_Date = '' WHERE Rig_Name = %s",
+                        (exp_r['rig_name'],)
+                    )
+            did_housekeeping_write = True
+
+        with conn_c.cursor() as c_chk:
+            c_chk.execute("SELECT 1 FROM Position_Log WHERE Target_Date >= %s LIMIT 1", (station_today_str_key,))
+            if c_chk.fetchone() is not None:
+                c_chk.execute("DELETE FROM Position_Log WHERE Target_Date >= %s", (station_today_str_key,))
+                did_housekeeping_write = True
+
+        if did_housekeeping_write:
+            conn_c._conn.commit()
+            shift_tr_df = pd.read_sql("SELECT * FROM Shift_Transfers ORDER BY Effective_Date ASC, id ASC", conn_c)
+            shift_tr_df.columns = [c.lower() for c in shift_tr_df.columns] if not shift_tr_df.empty else ["id", "name", "old_shift", "new_shift", "old_schedule", "new_schedule", "effective_date", "applied", "notes", "created_by", "created_at"]
+            app_df_c = pd.read_sql("SELECT * FROM Apparatus", conn_c)
+            app_df_c.columns = [c.lower() for c in app_df_c.columns]
+            app_df_c['oos_start_date'] = app_df_c['oos_start_date'].fillna('').astype(str).str.strip() if 'oos_start_date' in app_df_c.columns else ''
+            app_df_c['oos_end_date'] = app_df_c['oos_end_date'].fillna('').astype(str).str.strip() if 'oos_end_date' in app_df_c.columns else ''
+
+        p_df = pd.read_sql("SELECT * FROM Personnel", conn_c)
+        p_df.columns = [c.lower() for c in p_df.columns]
+        p_df['hire_date'] = p_df['hire_date'].fillna('2020-01-01') if 'hire_date' in p_df.columns else '2020-01-01'
+        p_df['tie_breaker'] = pd.to_numeric(p_df['tie_breaker'], errors='coerce').fillna(9999).astype(int) if 'tie_breaker' in p_df.columns else 9999
+        p_df['admin_24h_day'] = p_df['admin_24h_day'].fillna('None') if 'admin_24h_day' in p_df.columns else 'None'
+        p_df['staffs_trucks'] = p_df['staffs_trucks'].fillna(True).astype(bool) if 'staffs_trucks' in p_df.columns else True
+        p_df['seat_restriction'] = p_df['seat_restriction'].fillna('None').replace('', 'None') if 'seat_restriction' in p_df.columns else 'None'
+        p_df['restriction_note'] = p_df['restriction_note'].fillna('') if 'restriction_note' in p_df.columns else ''
+        p_df['start_date'] = p_df['start_date'].fillna('').astype(str).str.strip() if 'start_date' in p_df.columns else ''
+
+        lv_df = pd.read_sql("SELECT * FROM Leave_Ledger", conn_c)
+        lv_df.columns = [c.lower() for c in lv_df.columns] if not lv_df.empty else ["id", "target_date", "name", "leave_type", "start_time", "end_time", "total_hours"]
+
+        ot_df_all = pd.read_sql("SELECT * FROM Overtime_Log", conn_c)
+        ot_df_all.columns = [c.lower() for c in ot_df_all.columns] if not ot_df_all.empty else ["id", "target_date", "name", "ot_type", "start_time", "end_time", "total_hours"]
+
+        tr_df_all = pd.read_sql("SELECT * FROM Shift_Trades_V3", conn_c)
+        tr_df_all.columns = [c.lower() for c in tr_df_all.columns] if not tr_df_all.empty else ["id", "date_1", "name_1", "date_2", "name_2", "start_time", "end_time", "total_hours"]
+
+        aro_df_all = pd.read_sql("SELECT * FROM ARO_Watch", conn_c)
+        aro_df_all.columns = [c.lower() for c in aro_df_all.columns] if not aro_df_all.empty else ["id", "target_date", "watch_period", "name"]
+
+        ov_df_all = pd.read_sql("SELECT * FROM Manual_Overrides", conn_c)
+        ov_df_all.columns = [c.lower() for c in ov_df_all.columns] if not ov_df_all.empty else ["id", "target_date", "name", "seat", "period"]
+        ov_df_all['period'] = ov_df_all['period'].fillna('FULL') if 'period' in ov_df_all.columns else 'FULL'
+
+        pos_df_all = pd.read_sql("SELECT Target_Date, Name, Position, Hours FROM Position_Log WHERE Target_Date < %s", conn_c, params=(station_today_str_key,))
+        pos_df_all.columns = [c.lower() for c in pos_df_all.columns] if not pos_df_all.empty else ["target_date", "name", "position", "hours"]
+
+        st_df = pd.read_sql("SELECT Name, Position, SUM(Hours) as Total_Hours FROM Position_Log WHERE Target_Date < %s GROUP BY Name, Position", conn_c, params=(station_today_str_key,))
+        st_df.columns = [c.lower() for c in st_df.columns] if not st_df.empty else ["name", "position", "total_hours"]
+
+        ev_df = pd.read_sql("SELECT * FROM Station_Events", conn_c)
+        ev_df.columns = [c.lower() for c in ev_df.columns] if not ev_df.empty else ["id", "target_date", "event_type", "description", "start_time", "end_time", "instructor"]
+
+        oos_log_df = pd.read_sql("SELECT * FROM Apparatus_OOS_Log ORDER BY Start_Date DESC, id DESC", conn_c)
+        oos_log_df.columns = [c.lower() for c in oos_log_df.columns] if not oos_log_df.empty else ["id", "rig_name", "status", "start_date", "end_date", "notes", "created_by", "created_at"]
+
+        rem_df = pd.read_sql("SELECT * FROM Recurring_Reminders ORDER BY id ASC", conn_c)
+        rem_df.columns = [c.lower() for c in rem_df.columns] if not rem_df.empty else ["id", "title", "rule_type", "day_val", "weekday_val", "display_section", "assigned_to", "active", "created_by"]
+
+        return {
+            "personnel": p_df,
+            "leave": lv_df,
+            "ot": ot_df_all,
+            "trades": tr_df_all,
+            "aro_watch": aro_df_all,
+            "overrides": ov_df_all,
+            "pos_log": pos_df_all,
+            "stats": st_df,
+            "events": ev_df,
+            "app_oos_log": oos_log_df,
+            "apparatus": app_df_c,
+            "reminders": rem_df,
+            "shift_transfers": shift_tr_df,
+        }
+    finally:
+        conn_c.close()
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def load_date_notes_and_details_cached(date_key):
+    conn_c = get_db_connection()
+    try:
+        dn_df = pd.read_sql("SELECT * FROM Daily_Notes WHERE Target_Date = %s", conn_c, params=(date_key,))
+        dn_df.columns = [c.lower() for c in dn_df.columns] if not dn_df.empty else ["target_date", "notes_text", "updated_by", "updated_at"]
+
+        ex_df = pd.read_sql("SELECT * FROM Extra_Station_Details WHERE Target_Date = %s ORDER BY id ASC", conn_c, params=(date_key,))
+        ex_df.columns = [c.lower() for c in ex_df.columns] if not ex_df.empty else ["id", "target_date", "task", "assigned_to", "created_by"]
+        return dn_df, ex_df
+    finally:
+        conn_c.close()
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def load_ot_buckets_and_archives_cached():
+    conn_c = get_db_connection()
+    try:
+        b_df = pd.read_sql("SELECT * FROM Overtime_Buckets", conn_c)
+        a_df = pd.read_sql("SELECT * FROM OT_Archive ORDER BY id DESC", conn_c)
+        return b_df, a_df
+    finally:
+        conn_c.close()
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def load_audit_log_cached():
+    conn_c = get_db_connection()
+    try:
+        aud_df = pd.read_sql("SELECT id, Timestamp_ET, Admin_Name, Action_Type, Target_Date, Details FROM Audit_Log ORDER BY id DESC", conn_c)
+        return aud_df
+    finally:
+        conn_c.close()
+
+
+# Read Data & Authenticate Admin Session (Served from 30s TTL Cache; auto-invalidated on any DB write)
+admin_users_df = load_admin_users_cached().copy()
+
+# --- SIDEBAR: INDIVIDUAL ADMIN AUTH, SESSION LOCKOUT & NAVIGATION ---
+st.sidebar.markdown("### 🔒 System Access")
+
+if "auth_admin_name" not in st.session_state:
+    st.session_state.auth_admin_name = None
+    st.session_state.auth_admin_role = "Viewer"
+    st.session_state.auth_source = None
+if "pin_fail_count" not in st.session_state:
+    st.session_state.pin_fail_count = 0
+    st.session_state.pin_lockout_until = 0.0
+
+# Re-verify active status if logged in via DB Admin_Users
+if st.session_state.auth_admin_name and st.session_state.auth_source == "db":
+    still_active = (
+        admin_users_df[
+            (admin_users_df['admin_name'] == st.session_state.auth_admin_name)
+            & (admin_users_df['active'] == True)
+        ]
+        if not admin_users_df.empty else pd.DataFrame()
+    )
+    if still_active.empty:
+        st.session_state.auth_admin_name = None
+        st.session_state.auth_admin_role = "Viewer"
+        st.session_state.auth_source = None
+    else:
+        st.session_state.auth_admin_role = str(still_active.iloc[0].get('role', 'Shift Officer') or 'Shift Officer')
+
+now_epoch = time.time()
+lockout_remaining = int(round(st.session_state.pin_lockout_until - now_epoch))
+
+if st.session_state.auth_admin_name:
+    is_admin = True
+    current_admin_name = st.session_state.auth_admin_name
+    current_admin_role = st.session_state.auth_admin_role
+    is_full_admin = (current_admin_role == "Full Admin")
+    st.sidebar.success(f"✅ **{current_admin_name}**\n*({current_admin_role})*")
+    if st.sidebar.button("🚪 Log Out", use_container_width=True, key="sidebar_logout_btn"):
+        st.session_state.auth_admin_name = None
+        st.session_state.auth_admin_role = "Viewer"
+        st.session_state.auth_source = None
+        st.rerun()
+else:
     is_admin = False
     is_full_admin = False
     current_admin_name = "Read-Only"
     current_admin_role = "Viewer"
 
-    if clean_pin != "":
-        active_admins = admin_users_df[admin_users_df['active'] == True] if not admin_users_df.empty else pd.DataFrame()
-        matched_admin = active_admins[active_admins['pin_code'].astype(str).str.strip() == clean_pin] if not active_admins.empty else pd.DataFrame()
-
-        if not matched_admin.empty:
-            is_admin = True
-            current_admin_name = str(matched_admin.iloc[0]['admin_name'])
-            current_admin_role = str(matched_admin.iloc[0].get('role', 'Shift Officer') or 'Shift Officer')
-            is_full_admin = (current_admin_role == "Full Admin")
-        elif isinstance(st.secrets.get("ADMIN_PINS"), dict) and clean_pin in [str(v).strip() for v in st.secrets["ADMIN_PINS"].values()]:
-            for k_name, v_pin in st.secrets["ADMIN_PINS"].items():
-                if str(v_pin).strip() == clean_pin:
-                    is_admin = True
-                    current_admin_name = str(k_name)
-                    current_admin_role = "Full Admin"
-                    is_full_admin = True
-                    break
-        elif clean_pin == str(ADMIN_PIN).strip():
-            is_admin = True
-            current_admin_name = "Master Admin"
-            current_admin_role = "Full Admin"
-            is_full_admin = True
-
-    if is_admin:
-        st.sidebar.success(f"✅ **{current_admin_name}**\n*({current_admin_role})*")
-    elif clean_pin != "":
-        st.sidebar.error("❌ Invalid or Inactive PIN")
+    if lockout_remaining > 0:
+        mins_rem = max(1, (lockout_remaining + 59) // 60)
+        st.sidebar.error(f"⏳ Too many failed attempts. Locked for ~{mins_rem} min ({lockout_remaining}s).")
     else:
+        with st.sidebar.form("sidebar_pin_login_form", clear_on_submit=True):
+            entered_pin = st.text_input("Enter Individual PIN / Password", type="password")
+            login_submitted = st.form_submit_button("🔓 Unlock Admin", use_container_width=True)
+
+        if login_submitted:
+            clean_pin = entered_pin.strip()
+            if clean_pin:
+                matched_name = None
+                matched_role = "Viewer"
+                matched_source = None
+
+                active_admins = admin_users_df[admin_users_df['active'] == True] if not admin_users_df.empty else pd.DataFrame()
+                if not active_admins.empty:
+                    for _, adm_r in active_admins.iterrows():
+                        stored_p = str(adm_r['pin_code']).strip()
+                        if verify_pin(clean_pin, stored_p):
+                            matched_name = str(adm_r['admin_name'])
+                            matched_role = str(adm_r.get('role', 'Shift Officer') or 'Shift Officer')
+                            matched_source = "db"
+                            if not is_hashed_pin(stored_p):
+                                conn_up = get_db_connection()
+                                try:
+                                    with conn_up.cursor() as c_up:
+                                        c_up.execute(
+                                            "UPDATE Admin_Users SET Pin_Code = %s WHERE Admin_Name = %s",
+                                            (hash_pin(clean_pin), matched_name)
+                                        )
+                                    conn_up.commit()
+                                finally:
+                                    conn_up.close()
+                            break
+
+                if not matched_name and isinstance(st.secrets.get("ADMIN_PINS"), dict):
+                    for k_name, v_pin in st.secrets["ADMIN_PINS"].items():
+                        if verify_pin(clean_pin, str(v_pin)):
+                            matched_name = str(k_name)
+                            matched_role = "Full Admin"
+                            matched_source = "secrets"
+                            break
+
+                if not matched_name and ADMIN_PIN and verify_pin(clean_pin, ADMIN_PIN):
+                    matched_name = "Master Admin"
+                    matched_role = "Full Admin"
+                    matched_source = "secrets"
+
+                if matched_name:
+                    st.session_state.auth_admin_name = matched_name
+                    st.session_state.auth_admin_role = matched_role
+                    st.session_state.auth_source = matched_source
+                    st.session_state.pin_fail_count = 0
+                    st.session_state.pin_lockout_until = 0.0
+                    st.rerun()
+                else:
+                    st.session_state.pin_fail_count += 1
+                    if st.session_state.pin_fail_count >= MAX_PIN_ATTEMPTS:
+                        st.session_state.pin_lockout_until = time.time() + PIN_LOCKOUT_SECONDS
+                        st.session_state.pin_fail_count = 0
+                        st.sidebar.error("🚫 Maximum failed PIN attempts reached. Locked for 5 minutes.")
+                    else:
+                        rem_tries = MAX_PIN_ATTEMPTS - st.session_state.pin_fail_count
+                        st.sidebar.error(f"❌ Invalid or Inactive PIN ({rem_tries} attempt{'s' if rem_tries != 1 else ''} left)")
+
         st.sidebar.info("👀 Read-Only Mode")
 
-    st.sidebar.divider()
+st.sidebar.divider()
 
-    st.sidebar.markdown("<div style='font-size: 1.25rem; font-weight: 600; margin-bottom: 5px;'>Select Target Date</div>", unsafe_allow_html=True)
-    target_date = st.sidebar.date_input("Select Target Date", get_station_today(), label_visibility="collapsed")
-    target_date_str = target_date.strftime("%Y-%m-%d")
+st.sidebar.markdown("<div style='font-size: 1.25rem; font-weight: 600; margin-bottom: 5px;'>Select Target Date</div>", unsafe_allow_html=True)
+target_date = st.sidebar.date_input("Select Target Date", get_station_today(), label_visibility="collapsed")
+target_date_str = target_date.strftime("%Y-%m-%d")
 
-    anchor_date = datetime.date(2026, 9, 16)
-    shift_mod = (target_date - anchor_date).days % 3
+anchor_date = datetime.date(2026, 9, 16)
+shift_mod = (target_date - anchor_date).days % 3
 
-    if shift_mod == 0:
-        selected_shift, top_shift_color = "A-Shift", "#F44336"
-    elif shift_mod == 1:
-        selected_shift, top_shift_color = "B-Shift", "#2196F3"
-    else:
-        selected_shift, top_shift_color = "C-Shift", "#4CAF50"
+if shift_mod == 0:
+    selected_shift, top_shift_color = "A-Shift", "#F44336"
+elif shift_mod == 1:
+    selected_shift, top_shift_color = "B-Shift", "#2196F3"
+else:
+    selected_shift, top_shift_color = "C-Shift", "#4CAF50"
 
-    st.sidebar.divider()
+st.sidebar.divider()
 
-    st.sidebar.header("Navigation")
-    nav_options = [
-        "📋 Daily Roster",
-        "⏱️ Overtime Roster",
-        "📅 Leave Calendar",
-        "📆 Training & Events",
-        "📊 Seat Statistics"
-    ]
-    if is_admin:
-        nav_options.extend(["✍️ Data Entry", "🛡️ Audit & Admin PINs"])
+st.sidebar.header("Navigation")
+nav_options = [
+    "📋 Daily Roster",
+    "⏱️ Overtime Roster",
+    "📅 Leave Calendar",
+    "📆 Training & Events",
+    "📊 Seat Statistics"
+]
+if is_admin:
+    nav_options.extend(["✍️ Data Entry", "🛡️ Audit & Admin PINs"])
 
-    selected_page = st.sidebar.radio("Go to:", nav_options, label_visibility="collapsed")
+selected_page = st.sidebar.radio("Go to:", nav_options, label_visibility="collapsed")
 
-    all_personnel_df = pd.read_sql("SELECT * FROM Personnel", conn)
-    all_personnel_df.columns = [c.lower() for c in all_personnel_df.columns]
-    if 'hire_date' not in all_personnel_df.columns:
-        all_personnel_df['hire_date'] = '2020-01-01'
-    else:
-        all_personnel_df['hire_date'] = all_personnel_df['hire_date'].fillna('2020-01-01')
+station_today = get_station_today()
+station_today_str = station_today.strftime("%Y-%m-%d")
 
-    if 'tie_breaker' not in all_personnel_df.columns:
-        all_personnel_df['tie_breaker'] = 9999
-    else:
-        all_personnel_df['tie_breaker'] = pd.to_numeric(all_personnel_df['tie_breaker'], errors='coerce').fillna(9999).astype(int)
+_core_bundle = load_core_station_data_cached(station_today_str)
+all_personnel_df = _core_bundle["personnel"].copy()
+all_leave_df = _core_bundle["leave"].copy()
+all_ot_df = _core_bundle["ot"].copy()
+all_trades_df = _core_bundle["trades"].copy()
+all_aro_watch_df = _core_bundle["aro_watch"].copy()
+all_overrides_df = _core_bundle["overrides"].copy()
+all_pos_log_df = _core_bundle["pos_log"].copy()
+stats_df = _core_bundle["stats"].copy()
+events_df = _core_bundle["events"].copy()
+app_oos_log_df = _core_bundle["app_oos_log"].copy()
+app_df = _core_bundle["apparatus"].copy()
+recurring_reminders_df = _core_bundle["reminders"].copy()
+shift_transfers_df = _core_bundle["shift_transfers"].copy()
 
-    if 'admin_24h_day' not in all_personnel_df.columns:
-        all_personnel_df['admin_24h_day'] = 'None'
-    else:
-        all_personnel_df['admin_24h_day'] = all_personnel_df['admin_24h_day'].fillna('None')
+aro_watch_df = all_aro_watch_df[all_aro_watch_df['target_date'] == target_date_str].copy() if not all_aro_watch_df.empty else pd.DataFrame(columns=["id", "target_date", "watch_period", "name"])
+overrides_df = all_overrides_df[all_overrides_df['target_date'] == target_date_str].copy() if not all_overrides_df.empty else pd.DataFrame(columns=["id", "target_date", "name", "seat", "period"])
 
-    if 'staffs_trucks' not in all_personnel_df.columns:
-        all_personnel_df['staffs_trucks'] = True
-    else:
-        all_personnel_df['staffs_trucks'] = all_personnel_df['staffs_trucks'].fillna(True).astype(bool)
-
-    if 'seat_restriction' not in all_personnel_df.columns:
-        all_personnel_df['seat_restriction'] = 'None'
-    else:
-        all_personnel_df['seat_restriction'] = all_personnel_df['seat_restriction'].fillna('None').replace('', 'None')
-
-    if 'restriction_note' not in all_personnel_df.columns:
-        all_personnel_df['restriction_note'] = ''
-    else:
-        all_personnel_df['restriction_note'] = all_personnel_df['restriction_note'].fillna('')
-
-    if 'start_date' not in all_personnel_df.columns:
-        all_personnel_df['start_date'] = ''
-    else:
-        all_personnel_df['start_date'] = all_personnel_df['start_date'].fillna('').astype(str).str.strip()
-
-    all_leave_df = pd.read_sql("SELECT * FROM Leave_Ledger", conn)
-    all_leave_df.columns = [c.lower() for c in all_leave_df.columns] if not all_leave_df.empty else ["id", "target_date", "name", "leave_type", "start_time", "end_time", "total_hours"]
-
-    all_ot_df = pd.read_sql("SELECT * FROM Overtime_Log", conn)
-    all_ot_df.columns = [c.lower() for c in all_ot_df.columns] if not all_ot_df.empty else ["id", "target_date", "name", "ot_type", "start_time", "end_time", "total_hours"]
-
-    all_trades_df = pd.read_sql("SELECT * FROM Shift_Trades_V3", conn)
-    all_trades_df.columns = [c.lower() for c in all_trades_df.columns] if not all_trades_df.empty else ["id", "date_1", "name_1", "date_2", "name_2", "start_time", "end_time", "total_hours"]
-
-    station_today = get_station_today()
-    station_today_str = station_today.strftime("%Y-%m-%d")
-
-    all_aro_watch_df = pd.read_sql("SELECT * FROM ARO_Watch", conn)
-    all_aro_watch_df.columns = [c.lower() for c in all_aro_watch_df.columns] if not all_aro_watch_df.empty else ["id", "target_date", "watch_period", "name"]
-    aro_watch_df = all_aro_watch_df[all_aro_watch_df['target_date'] == target_date_str].copy() if not all_aro_watch_df.empty else pd.DataFrame(columns=["id", "target_date", "watch_period", "name"])
-
-    all_overrides_df = pd.read_sql("SELECT * FROM Manual_Overrides", conn)
-    all_overrides_df.columns = [c.lower() for c in all_overrides_df.columns] if not all_overrides_df.empty else ["id", "target_date", "name", "seat", "period"]
-    if 'period' not in all_overrides_df.columns:
-        all_overrides_df['period'] = 'FULL'
-    else:
-        all_overrides_df['period'] = all_overrides_df['period'].fillna('FULL')
-    overrides_df = all_overrides_df[all_overrides_df['target_date'] == target_date_str].copy() if not all_overrides_df.empty else pd.DataFrame(columns=["id", "target_date", "name", "seat", "period"])
-
-    # Ensure Position_Log only reflects completed past shifts (< station_today_str)
-    with conn.cursor() as c_clean:
-        c_clean.execute("DELETE FROM Position_Log WHERE Target_Date >= %s", (station_today_str,))
-    conn.commit()
-
-    all_pos_log_df = pd.read_sql("SELECT Target_Date, Name, Position, Hours FROM Position_Log WHERE Target_Date < %s", conn, params=(station_today_str,))
-    all_pos_log_df.columns = [c.lower() for c in all_pos_log_df.columns] if not all_pos_log_df.empty else ["target_date", "name", "position", "hours"]
-
-    stats_df = pd.read_sql("SELECT Name, Position, SUM(Hours) as Total_Hours FROM Position_Log WHERE Target_Date < %s GROUP BY Name, Position", conn, params=(station_today_str,))
-    stats_df.columns = [c.lower() for c in stats_df.columns] if not stats_df.empty else ["name", "position", "total_hours"]
-
-    events_df = pd.read_sql("SELECT * FROM Station_Events", conn)
-    events_df.columns = [c.lower() for c in events_df.columns] if not events_df.empty else ["id", "target_date", "event_type", "description", "start_time", "end_time", "instructor"]
-
-    app_df = pd.read_sql("SELECT * FROM Apparatus", conn)
-    app_df.columns = [c.lower() for c in app_df.columns]
-
-    daily_notes_df = pd.read_sql("SELECT * FROM Daily_Notes WHERE Target_Date = %s", conn, params=(target_date_str,))
-    daily_notes_df.columns = [c.lower() for c in daily_notes_df.columns] if not daily_notes_df.empty else ["target_date", "notes_text", "updated_by", "updated_at"]
-
-    extra_details_df = pd.read_sql("SELECT * FROM Extra_Station_Details WHERE Target_Date = %s ORDER BY id ASC", conn, params=(target_date_str,))
-    extra_details_df.columns = [c.lower() for c in extra_details_df.columns] if not extra_details_df.empty else ["id", "target_date", "task", "assigned_to", "created_by"]
-
-    recurring_reminders_df = pd.read_sql("SELECT * FROM Recurring_Reminders ORDER BY id ASC", conn)
-    recurring_reminders_df.columns = [c.lower() for c in recurring_reminders_df.columns] if not recurring_reminders_df.empty else ["id", "title", "rule_type", "day_val", "weekday_val", "display_section", "assigned_to", "active", "created_by"]
-
-    shift_transfers_df = pd.read_sql("SELECT * FROM Shift_Transfers ORDER BY Effective_Date ASC, id ASC", conn)
-    shift_transfers_df.columns = [c.lower() for c in shift_transfers_df.columns] if not shift_transfers_df.empty else ["id", "name", "old_shift", "new_shift", "old_schedule", "new_schedule", "effective_date", "applied", "notes", "created_by", "created_at"]
-
-    # Auto-apply any scheduled shift transfers whose effective date has arrived (<= station_today_str)
-    if not shift_transfers_df.empty:
-        due_transfers = shift_transfers_df[
-            (shift_transfers_df['applied'] == False)
-            & (shift_transfers_df['effective_date'].astype(str) <= station_today_str)
-        ]
-        if not due_transfers.empty:
-            with conn.cursor() as c_tr:
-                for _, tr in due_transfers.iterrows():
-                    tr_name = str(tr['name']).strip()
-                    tr_new_shift = str(tr['new_shift']).strip()
-                    tr_new_sched = str(tr['new_schedule']).strip()
-                    tr_old_shift = str(tr.get('old_shift', '') or '').strip()
-                    tr_eff = str(tr['effective_date']).strip()
-                    c_tr.execute(
-                        "UPDATE Personnel SET Shift = %s, Schedule = %s WHERE Name = %s",
-                        (tr_new_shift, tr_new_sched, tr_name)
-                    )
-                    if tr_new_shift in ("A", "B", "C"):
-                        c_tr.execute(
-                            "UPDATE Overtime_Buckets SET Shift = %s WHERE Name = %s",
-                            (tr_new_shift, tr_name)
-                        )
-                    c_tr.execute("UPDATE Shift_Transfers SET Applied = TRUE WHERE id = %s", (int(tr['id']),))
-                    c_tr.execute(
-                        "INSERT INTO Audit_Log (Timestamp_ET, Admin_Name, Action_Type, Target_Date, Details) VALUES (%s, %s, %s, %s, %s)",
-                        (
-                            get_station_timestamp_str(),
-                            "System Auto-Transfer",
-                            "Scheduled Shift Transfer Applied",
-                            tr_eff,
-                            f"{tr_name} permanently moved from {tr_old_shift}-Shift to {tr_new_shift}-Shift (effective {tr_eff})"
-                        )
-                    )
-            conn.commit()
-            all_personnel_df = pd.read_sql("SELECT * FROM Personnel", conn)
-            all_personnel_df.columns = [c.lower() for c in all_personnel_df.columns]
-            all_personnel_df['hire_date'] = all_personnel_df['hire_date'].fillna('2020-01-01')
-            all_personnel_df['tie_breaker'] = pd.to_numeric(all_personnel_df['tie_breaker'], errors='coerce').fillna(9999).astype(int)
-            all_personnel_df['admin_24h_day'] = all_personnel_df['admin_24h_day'].fillna('None')
-            all_personnel_df['staffs_trucks'] = all_personnel_df['staffs_trucks'].fillna(True).astype(bool)
-            all_personnel_df['seat_restriction'] = all_personnel_df['seat_restriction'].fillna('None').replace('', 'None')
-            all_personnel_df['restriction_note'] = all_personnel_df['restriction_note'].fillna('')
-            all_personnel_df['start_date'] = all_personnel_df['start_date'].fillna('').astype(str).str.strip()
-            shift_transfers_df = pd.read_sql("SELECT * FROM Shift_Transfers ORDER BY Effective_Date ASC, id ASC", conn)
-            shift_transfers_df.columns = [c.lower() for c in shift_transfers_df.columns]
-finally:
-    conn.close()
+_dn_df_cached, _ex_df_cached = load_date_notes_and_details_cached(target_date_str)
+daily_notes_df = _dn_df_cached.copy()
+extra_details_df = _ex_df_cached.copy()
 
 
 def log_audit_event(conn_or_cur, action_type, target_date_val, details_str, admin_override=None):
@@ -1441,11 +1808,129 @@ def unlock_seats_for_leave(cur, date_str_val, person_name, start_time="0700", en
 
     return unlocked_seats, cleared_watches
 
-# Evaluate Apparatus Status
-app_status_dict = dict(zip(app_df['rig_name'], app_df['status']))
-oos_list = [k for k, v in app_status_dict.items() if v != "In Service"]
+
+def mark_past_dates_for_resync(cur, date_strs_iterable):
+    """
+    Clears `Position_Log` rows from the earliest modified historical date (`< station_today_str`)
+    through yesterday so the Automatic Past-Shift Commit Engine immediately recomputes
+    `Position_Log` and `Seat Statistics` chronologically on rerun—even when edits are made
+    from the Leave Calendar, Overtime Roster, or Data Entry tabs.
+    """
+    past_dts = [str(d).strip() for d in date_strs_iterable if d and str(d).strip() < station_today_str]
+    if past_dts:
+        earliest_past = min(past_dts)
+        cur.execute(
+            "DELETE FROM Position_Log WHERE Target_Date >= %s AND Target_Date < %s",
+            (earliest_past, station_today_str)
+        )
+
+# Evaluate Date-Aware Apparatus Status (Prevents today's OOS rigs from altering historical rosters or out-of-window forecasts)
 default_rig_names = ["CH-222", "R-221", "E-221", "Tanker", "Crash-1", "Crash-3", "Crash-4", "Crash-8", "ARO"]
-temp_rigs = [r for r in app_status_dict.keys() if r not in default_rig_names]
+all_known_rigs = list(dict.fromkeys(default_rig_names + app_df['rig_name'].tolist()))
+temp_rigs = [r for r in app_df['rig_name'].tolist() if r not in default_rig_names]
+
+
+def get_app_status_for_date(check_date_str):
+    """Returns `{rig_name: status_str}` specifically active on `check_date_str`."""
+    d_str = str(check_date_str).strip()
+    status_map = {r: "In Service" for r in all_known_rigs}
+
+    matched_from_log = set()
+    rigs_with_log_history = set()
+    if not app_oos_log_df.empty:
+        for _, row in app_oos_log_df.iterrows():
+            r_nm = str(row.get('rig_name', '') or '').strip()
+            if not r_nm:
+                continue
+            rigs_with_log_history.add(r_nm)
+            if r_nm in matched_from_log:
+                continue
+            st_val = str(row.get('status', 'In Service') or 'In Service').strip()
+            s_dt = str(row.get('start_date', '') or '').strip()
+            e_dt = str(row.get('end_date', '') or '').strip()
+            if s_dt and d_str < s_dt:
+                continue
+            if e_dt and d_str > e_dt:
+                continue
+            if st_val != "In Service":
+                status_map[r_nm] = st_val
+                matched_from_log.add(r_nm)
+
+    # Fallback to Apparatus table only for rigs with no Apparatus_OOS_Log history (e.g., pre-v20 backup)
+    for _, a_row in app_df.iterrows():
+        r_nm = str(a_row['rig_name']).strip()
+        if r_nm in matched_from_log or r_nm in rigs_with_log_history:
+            continue
+        a_stat = str(a_row.get('status', 'In Service') or 'In Service').strip()
+        if a_stat == "In Service":
+            continue
+        s_dt = str(a_row.get('oos_start_date', '') or '').strip()
+        e_dt = str(a_row.get('oos_end_date', '') or '').strip()
+        eff_s = s_dt if s_dt else station_today_str
+        if d_str >= eff_s and (not e_dt or d_str <= e_dt):
+            status_map[r_nm] = a_stat
+
+    return status_map
+
+
+def get_oos_list_for_date(check_date_str):
+    st_map = get_app_status_for_date(check_date_str)
+    return [k for k, v in st_map.items() if v != "In Service"]
+
+
+app_status_today_dict = get_app_status_for_date(station_today_str)
+app_status_dict = get_app_status_for_date(target_date_str)
+oos_list = [k for k, v in app_status_dict.items() if v != "In Service"]
+
+
+def get_shift_slice_bounds(start_time, end_time, total_hours):
+    """Converts (start_time, end_time, total_hours) on a 0700-0700 shift into (s_idx, e_idx) in [0..240]."""
+    try:
+        hrs_f = float(total_hours)
+    except Exception:
+        hrs_f = 24.0
+    if hrs_f >= 24.0:
+        return 0, 240
+    s_idx = int(round(time_to_shift_hr(start_time) * 10))
+    e_idx = int(round(time_to_shift_hr(end_time) * 10))
+    if e_idx <= s_idx:
+        if hrs_f > 0:
+            e_idx = min(240, int(round((time_to_shift_hr(start_time) + hrs_f) * 10)))
+        else:
+            e_idx = 240
+    s_idx = max(0, min(240, s_idx))
+    e_idx = max(0, min(240, e_idx))
+    return s_idx, e_idx
+
+
+def find_overlapping_entries(cur, table_name, date_str_val, person_name, start_time, end_time, total_hours, exclude_id=None):
+    """
+    Checks `Leave_Ledger` or `Overtime_Log` for any existing entry for `person_name` on `date_str_val`
+    whose working/absence time window overlaps `(start_time, end_time, total_hours)`.
+    Returns a list of human-readable conflict descriptions.
+    """
+    type_col = "Leave_Type" if table_name == "Leave_Ledger" else "OT_Type"
+    clean_target = clean_display_name(person_name).lower()
+    if exclude_id is not None:
+        cur.execute(
+            f"SELECT id, Name, {type_col}, Start_Time, End_Time, Total_Hours FROM {table_name} WHERE Target_Date = %s AND id != %s",
+            (date_str_val, int(exclude_id))
+        )
+    else:
+        cur.execute(
+            f"SELECT id, Name, {type_col}, Start_Time, End_Time, Total_Hours FROM {table_name} WHERE Target_Date = %s",
+            (date_str_val,)
+        )
+    new_s, new_e = get_shift_slice_bounds(start_time, end_time, total_hours)
+    conflicts = []
+    for r_id, r_nm, r_tp, r_st, r_et, r_hrs in cur.fetchall():
+        if clean_display_name(r_nm).lower() != clean_target:
+            continue
+        ex_s, ex_e = get_shift_slice_bounds(r_st, r_et, r_hrs)
+        if max(new_s, ex_s) < min(new_e, ex_e):
+            hrs_disp = int(float(r_hrs)) if float(r_hrs) % 1 == 0 else round(float(r_hrs), 1)
+            conflicts.append(f"{r_tp} ({r_st}-{r_et}, {hrs_disp}h)")
+    return conflicts
 
 
 
@@ -2019,7 +2504,9 @@ def assign_optimal_rotating_seats(candidates_pool, open_seats_list, stats_local)
 
 
 # --- CENTRALIZED ROSTER ASSIGNMENT ENGINE ---
-def build_roster_assignment(am_c, pm_c, am_ov_local, pm_ov_local, stats_local, partial_leaves_list, seat_segs_local=None):
+def build_roster_assignment(am_c, pm_c, am_ov_local, pm_ov_local, stats_local, partial_leaves_list, seat_segs_local=None, oos_list_local=None):
+    if oos_list_local is None:
+        oos_list_local = oos_list
     am_r = get_empty_rigs()
     pm_r = get_empty_rigs()
     am_p = am_c.copy()
@@ -2120,12 +2607,12 @@ def build_roster_assignment(am_c, pm_c, am_ov_local, pm_ov_local, stats_local, p
 
     # 4. AM Crash (extra personnel above 9; assign eligible Crash Drivers first, then place non-drivers into Crew Chief/FF)
     for rig, pos in crash_seats:
-        if rig not in oos_list and am_p and am_r[rig][pos] == "":
+        if rig not in oos_list_local and am_p and am_r[rig][pos] == "":
             elig_idx = next((i for i, p in enumerate(am_p) if is_seat_allowed(p["Name"], rig, pos)), None)
             if elig_idx is not None:
                 am_r[rig][pos] = am_p.pop(elig_idx)["Name"]
     for rig, _ in crash_seats:
-        if rig not in oos_list and am_p:
+        if rig not in oos_list_local and am_p:
             if am_r[rig]["Crew Chief"] == "":
                 am_r[rig]["Crew Chief"] = am_p.pop(0)["Name"]
             elif am_r[rig].get("Firefighter", "") == "":
@@ -2244,12 +2731,12 @@ def build_roster_assignment(am_c, pm_c, am_ov_local, pm_ov_local, stats_local, p
     structural_pm_pool = [p for p in structural_pm_pool if clean_display_name(p["Name"]) not in locked_crash_pm_clean]
 
     for rig, pos in crash_seats:
-        if rig not in oos_list and pm_r[rig][pos] == "" and structural_pm_pool:
+        if rig not in oos_list_local and pm_r[rig][pos] == "" and structural_pm_pool:
             elig_idx = next((i for i, p in enumerate(structural_pm_pool) if is_seat_allowed(p["Name"], rig, pos)), None)
             if elig_idx is not None:
                 pm_r[rig][pos] = structural_pm_pool.pop(elig_idx)["Name"]
     for rig, _ in crash_seats:
-        if rig not in oos_list and structural_pm_pool:
+        if rig not in oos_list_local and structural_pm_pool:
             if pm_r[rig]["Crew Chief"] == "":
                 pm_r[rig]["Crew Chief"] = structural_pm_pool.pop(0)["Name"]
             elif pm_r[rig].get("Firefighter", "") == "":
@@ -2502,53 +2989,6 @@ on_duty_dropdown_list = sorted(
     )
 )
 
-def get_transition_time_for_date_sim(am_full, pm_full, date_str_local, ot_df_local, trades_df_local, leave_df_local):
-    am_n = clean_display_name(am_full) if am_full else ""
-    pm_n = clean_display_name(pm_full) if pm_full else ""
-
-    t_time = "1500"
-    if pm_n and pm_n != "VACANT":
-        if not ot_df_local.empty:
-            for _, r in ot_df_local[ot_df_local['name'] == pm_n].iterrows():
-                if str(r['start_time']).replace(":", "").strip() != "0700":
-                    t_time = r['start_time']
-        if not trades_df_local.empty:
-            cond = (
-                ((trades_df_local['date_1'] == date_str_local) & (trades_df_local['name_2'] == pm_n)) |
-                ((trades_df_local['date_2'] == date_str_local) & (trades_df_local['name_1'] == pm_n))
-            )
-            for _, r in trades_df_local[cond].iterrows():
-                if str(r['start_time']).replace(":", "").strip() != "0700":
-                    t_time = r['start_time']
-        if not leave_df_local.empty:
-            for _, r in leave_df_local[leave_df_local['name'] == pm_n].iterrows():
-                if str(r['start_time']).replace(":", "").strip() == "0700" and float(r['total_hours']) < 24:
-                    t_time = r['end_time']
-
-    if am_n and am_n != "VACANT":
-        if not leave_df_local.empty:
-            for _, r in leave_df_local[leave_df_local['name'] == am_n].iterrows():
-                if str(r['start_time']).replace(":", "").strip() != "0700":
-                    t_time = r['start_time']
-        if not trades_df_local.empty:
-            cond = (
-                ((trades_df_local['date_1'] == date_str_local) & (trades_df_local['name_1'] == am_n)) |
-                ((trades_df_local['date_2'] == date_str_local) & (trades_df_local['name_2'] == am_n))
-            )
-            for _, r in trades_df_local[cond].iterrows():
-                if str(r['start_time']).replace(":", "").strip() != "0700":
-                    t_time = r['start_time']
-        if not ot_df_local.empty:
-            for _, r in ot_df_local[ot_df_local['name'] == am_n].iterrows():
-                if str(r['end_time']).replace(":", "").strip() != "0700" and float(r['total_hours']) < 24:
-                    t_time = r['end_time']
-
-    t_time = str(t_time).replace(":", "").strip()
-    if len(t_time) == 3:
-        t_time = "0" + t_time
-    return t_time
-
-
 def simulate_single_date_roster(sim_dt, running_stats):
     """
     Computes the full AM/PM roster and Position_Log records for `sim_dt` using `running_stats`,
@@ -2715,9 +3155,10 @@ def simulate_single_date_roster(sim_dt, running_stats):
     s_am_c.sort(key=lambda x: x["Seniority"])
     s_pm_c.sort(key=lambda x: x["Seniority"])
 
-    s_am_r_raw, s_pm_r_raw = build_roster_assignment(s_am_c, s_pm_c, sim_ov_am, sim_ov_pm, running_stats, s_p_leaves, sim_ov_segs)
-    s_am_r = apply_cross_staffing_and_watches(s_am_r_raw, sim_w_dict, oos_list)
-    s_pm_r = apply_cross_staffing_and_watches(s_pm_r_raw, sim_w_dict, oos_list)
+    sim_oos_list = get_oos_list_for_date(sim_str)
+    s_am_r_raw, s_pm_r_raw = build_roster_assignment(s_am_c, s_pm_c, sim_ov_am, sim_ov_pm, running_stats, s_p_leaves, sim_ov_segs, oos_list_local=sim_oos_list)
+    s_am_r = apply_cross_staffing_and_watches(s_am_r_raw, sim_w_dict, sim_oos_list)
+    s_pm_r = apply_cross_staffing_and_watches(s_pm_r_raw, sim_w_dict, sim_oos_list)
 
     records = []
     for rig, seats in s_am_r.items():
@@ -2762,16 +3203,16 @@ def simulate_single_date_roster(sim_dt, running_stats):
     return s_am_r, s_pm_r, records
 
 
-# --- AUTOMATIC PAST-SHIFT COMMIT ENGINE (WHEN DATE PASSES FROM TODAY TO YESTERDAY) ---
+# --- AUTOMATIC PAST-SHIFT COMMIT ENGINE (CHRONOLOGICAL CATCH-UP & HISTORICAL RE-SYNC) ---
 logged_past_dates = set(all_pos_log_df['target_date'].unique().tolist()) if not all_pos_log_df.empty else set()
 yesterday_dt = station_today - datetime.timedelta(days=1)
 
 if logged_past_dates:
     try:
-        max_logged_dt = datetime.datetime.strptime(max(logged_past_dates), "%Y-%m-%d").date()
+        min_logged_dt = datetime.datetime.strptime(min(logged_past_dates), "%Y-%m-%d").date()
     except Exception:
-        max_logged_dt = yesterday_dt - datetime.timedelta(days=1)
-    start_catchup_dt = min(max_logged_dt + datetime.timedelta(days=1), yesterday_dt)
+        min_logged_dt = yesterday_dt
+    start_catchup_dt = min(min_logged_dt, yesterday_dt)
 else:
     start_catchup_dt = yesterday_dt
 
@@ -2784,13 +3225,26 @@ while cur_catchup <= yesterday_dt:
     cur_catchup += datetime.timedelta(days=1)
 
 if missing_past_dates:
+    # Build base stat_lookup strictly prior to the first missing past date so chronological catch-up never double-counts
+    first_missing_str = missing_past_dates[0].strftime("%Y-%m-%d")
+    prior_pos_df = all_pos_log_df[all_pos_log_df['target_date'] < first_missing_str] if not all_pos_log_df.empty else pd.DataFrame()
+    catchup_stat_lookup = {}
+    if not prior_pos_df.empty:
+        grp_prior = prior_pos_df.groupby(['name', 'position'])['hours'].sum().reset_index()
+        for _, r_p in grp_prior.iterrows():
+            cn_p = r_p['name']
+            if cn_p not in catchup_stat_lookup:
+                catchup_stat_lookup[cn_p] = {}
+            catchup_stat_lookup[cn_p][r_p['position']] = float(r_p['hours'])
+
     auto_commit_records = []
     for m_dt in missing_past_dates:
         try:
-            _, _, m_recs = simulate_single_date_roster(m_dt, stat_lookup)
+            _, _, m_recs = simulate_single_date_roster(m_dt, catchup_stat_lookup)
             auto_commit_records.extend(m_recs)
         except Exception:
             pass
+    stat_lookup = catchup_stat_lookup
     if auto_commit_records:
         conn_auto = get_db_connection()
         try:
@@ -2802,7 +3256,9 @@ if missing_past_dates:
                     auto_commit_records
                 )
             conn_auto.commit()
-            # Refresh stats_df so Seat Statistics tab immediately reflects auto-committed shifts
+            # Refresh all_pos_log_df and stats_df so Seat Statistics & past views immediately reflect auto-committed shifts
+            all_pos_log_df = pd.read_sql("SELECT Target_Date, Name, Position, Hours FROM Position_Log WHERE Target_Date < %s", conn_auto, params=(station_today_str,))
+            all_pos_log_df.columns = [c.lower() for c in all_pos_log_df.columns] if not all_pos_log_df.empty else ["target_date", "name", "position", "hours"]
             stats_df = pd.read_sql(
                 "SELECT Name, Position, SUM(Hours) as Total_Hours FROM Position_Log WHERE Target_Date < %s GROUP BY Name, Position",
                 conn_auto,
@@ -2813,23 +3269,50 @@ if missing_past_dates:
             conn_auto.close()
 
 
-# --- DYNAMIC ROLLING FORECAST FOR TODAY & FUTURE DATES ---
-effective_stat_lookup = copy.deepcopy(stat_lookup)
-if target_date > station_today:
-    # Step chronologically from station_today through target_date - 1 day
-    # so every intermediate shift's projected hours are counted when forecasting future shifts.
-    max_forecast_horizon = station_today + datetime.timedelta(days=180)
-    sim_cursor = station_today
-    sim_limit = min(target_date, max_forecast_horizon)
-    while sim_cursor < sim_limit:
+# --- DYNAMIC ROLLING FORECAST FOR TODAY & FUTURE DATES (INCREMENTAL CACHE) ---
+def get_cached_future_stat_lookup(limit_dt):
+    """
+    Incrementally caches intermediate simulated days (`station_today` .. `limit_dt - 1`) in `st.session_state`
+    keyed by `(station_today_str, _data_cache_rev)` so opening popovers or stepping forward across future dates
+    reuses already-computed shift projections instead of re-solving 30-180 days of permutations on every click.
+    """
+    cache_rev = st.session_state.get("_data_cache_rev", 0)
+    f_cache = st.session_state.get("_forecast_cache")
+    if not isinstance(f_cache, dict) or f_cache.get("today") != station_today_str or f_cache.get("rev") != cache_rev:
+        f_cache = {
+            "today": station_today_str,
+            "rev": cache_rev,
+            "snapshots": {station_today_str: copy.deepcopy(stat_lookup)},
+            "furthest_dt": station_today,
+        }
+        st.session_state["_forecast_cache"] = f_cache
+
+    limit_str = limit_dt.strftime("%Y-%m-%d")
+    if limit_str in f_cache["snapshots"]:
+        return copy.deepcopy(f_cache["snapshots"][limit_str])
+
+    cur_dt = f_cache["furthest_dt"]
+    cur_str = cur_dt.strftime("%Y-%m-%d")
+    running = copy.deepcopy(f_cache["snapshots"][cur_str])
+    while cur_dt < limit_dt:
         try:
-            simulate_single_date_roster(sim_cursor, effective_stat_lookup)
+            simulate_single_date_roster(cur_dt, running)
         except Exception:
             pass
-        sim_cursor += datetime.timedelta(days=1)
-elif target_date < station_today:
-    # When viewing or editing a past date (< station_today), exclude that date's own logged hours
-    # before computing its roster so it doesn't double-count itself, and sync Position_Log if edited.
+        cur_dt += datetime.timedelta(days=1)
+        f_cache["snapshots"][cur_dt.strftime("%Y-%m-%d")] = copy.deepcopy(running)
+
+    if limit_dt > f_cache["furthest_dt"]:
+        f_cache["furthest_dt"] = limit_dt
+    return copy.deepcopy(f_cache["snapshots"][limit_str])
+
+
+effective_stat_lookup = copy.deepcopy(stat_lookup)
+roster_generation_error = False
+am_roster = get_empty_rigs()
+pm_roster = get_empty_rigs()
+
+if target_date < station_today:
     past_other_df = all_pos_log_df[all_pos_log_df['target_date'] < target_date_str] if not all_pos_log_df.empty else pd.DataFrame()
     effective_stat_lookup = {}
     if not past_other_df.empty:
@@ -2840,135 +3323,175 @@ elif target_date < station_today:
                 effective_stat_lookup[cn] = {}
             effective_stat_lookup[cn][r['position']] = float(r['hours'])
 
-roster_generation_error = False
-try:
-    am_rigs_raw, pm_rigs_raw = build_roster_assignment(am_crew, pm_crew, seat_to_override_am, seat_to_override_pm, effective_stat_lookup, partial_leaves, seat_to_override_segments)
-    am_roster = apply_cross_staffing_and_watches(am_rigs_raw, db_watches, oos_list)
-    pm_roster = apply_cross_staffing_and_watches(pm_rigs_raw, db_watches, oos_list)
-except IndexError:
-    roster_generation_error = True
+# Only build the full visual roster and run rolling future forecasts when on Daily Roster.
+if selected_page == "📋 Daily Roster":
+    if target_date > station_today:
+        max_forecast_horizon = station_today + datetime.timedelta(days=180)
+        sim_limit = min(target_date, max_forecast_horizon)
+        effective_stat_lookup = get_cached_future_stat_lookup(sim_limit)
 
-# If viewing/editing a completed past shift (< station_today), automatically keep its Position_Log entry synced
-if not roster_generation_error and target_date < station_today:
-    _, _, synced_past_records = simulate_single_date_roster(target_date, copy.deepcopy(effective_stat_lookup))
-    curr_logged_for_target = all_pos_log_df[all_pos_log_df['target_date'] == target_date_str] if not all_pos_log_df.empty else pd.DataFrame()
-    old_tuples = sorted([(r['target_date'], r['name'], r['position'], round(float(r['hours']), 1)) for _, r in curr_logged_for_target.iterrows()])
-    new_tuples = sorted([(r[0], r[1], r[2], round(float(r[3]), 1)) for r in synced_past_records])
-    if old_tuples != new_tuples:
-        conn_sync = get_db_connection()
-        try:
-            with conn_sync.cursor() as c_sync:
-                c_sync.execute("DELETE FROM Position_Log WHERE Target_Date = %s", (target_date_str,))
-                if synced_past_records:
-                    c_sync.executemany(
-                        "INSERT INTO Position_Log (Target_Date, Name, Position, Hours) VALUES (%s, %s, %s, %s)",
-                        synced_past_records
-                    )
-            conn_sync.commit()
-            stats_df = pd.read_sql(
-                "SELECT Name, Position, SUM(Hours) as Total_Hours FROM Position_Log WHERE Target_Date < %s GROUP BY Name, Position",
-                conn_sync,
-                params=(station_today_str,)
-            )
-            stats_df.columns = [c.lower() for c in stats_df.columns] if not stats_df.empty else ["name", "position", "total_hours"]
-        finally:
-            conn_sync.close()
+    try:
+        am_rigs_raw, pm_rigs_raw = build_roster_assignment(am_crew, pm_crew, seat_to_override_am, seat_to_override_pm, effective_stat_lookup, partial_leaves, seat_to_override_segments, oos_list_local=oos_list)
+        am_roster = apply_cross_staffing_and_watches(am_rigs_raw, db_watches, oos_list)
+        pm_roster = apply_cross_staffing_and_watches(pm_rigs_raw, db_watches, oos_list)
+    except IndexError:
+        roster_generation_error = True
+
+    # If viewing/editing a completed past shift (< station_today) on Daily Roster, automatically keep its Position_Log entry synced
+    if not roster_generation_error and target_date < station_today:
+        _, _, synced_past_records = simulate_single_date_roster(target_date, copy.deepcopy(effective_stat_lookup))
+        curr_logged_for_target = all_pos_log_df[all_pos_log_df['target_date'] == target_date_str] if not all_pos_log_df.empty else pd.DataFrame()
+        old_tuples = sorted([(r['target_date'], r['name'], r['position'], round(float(r['hours']), 1)) for _, r in curr_logged_for_target.iterrows()])
+        new_tuples = sorted([(r[0], r[1], r[2], round(float(r[3]), 1)) for r in synced_past_records])
+        if old_tuples != new_tuples:
+            conn_sync = get_db_connection()
+            try:
+                with conn_sync.cursor() as c_sync:
+                    c_sync.execute("DELETE FROM Position_Log WHERE Target_Date = %s", (target_date_str,))
+                    if synced_past_records:
+                        c_sync.executemany(
+                            "INSERT INTO Position_Log (Target_Date, Name, Position, Hours) VALUES (%s, %s, %s, %s)",
+                            synced_past_records
+                        )
+                conn_sync.commit()
+                stats_df = pd.read_sql(
+                    "SELECT Name, Position, SUM(Hours) as Total_Hours FROM Position_Log WHERE Target_Date < %s GROUP BY Name, Position",
+                    conn_sync,
+                    params=(station_today_str,)
+                )
+                stats_df.columns = [c.lower() for c in stats_df.columns] if not stats_df.empty else ["name", "position", "total_hours"]
+            finally:
+                conn_sync.close()
 
 
-# --- OT Shortage Calculation Engine (Skyline Decomposition) ---
-headcount = [0] * 240
-for _, p in all_personnel_df.iterrows():
-    name = p['name']
-    if not is_person_active_on_date(name, target_date_str):
-        continue
-    p_shift, sched = get_effective_assignment_on_date(name, target_date_str)
-    is_core = bool(p.get('core_manning', True))
-    staffs_trucks_flag = bool(p.get('staffs_trucks', True))
-    is_admin_member = (sched.lower() == 'admin' or p_shift.upper() == 'ADMIN')
+# --- OT Shortage Calculation Engine (Per-Person Clamped Skyline Decomposition) ---
+def compute_date_skyline_headcount(eval_dt, include_admin_cap_at_9=False):
+    """
+    Computes the 240-slice (6-minute resolution across 0700-0700) headcount array for `eval_dt`,
+    tracking presence strictly per person (`0` or `1` per slice) so overlapping Admin/Trade/OT
+    windows or subsequent leave entries never double-count a single firefighter.
+    When `include_admin_cap_at_9=True` (used for Leave Calendar manning display), available weekday
+    Admin personnel only supplement manning up to 9 (matching Daily Roster behavior).
+    """
+    d_str = eval_dt.strftime("%Y-%m-%d")
+    s_mod = (eval_dt - anchor_date).days % 3
+    d_shift = "A" if s_mod == 0 else ("B" if s_mod == 1 else "C")
+    wk_idx = eval_dt.weekday()
 
-    # Personnel marked as Never Staffing Apparatus (e.g., Fire Chief White) or non-core recruits do not count toward apparatus manning
-    if not staffs_trucks_flag:
-        continue
-    if not is_core and not is_admin_member:
-        continue
+    day_leaves_local = all_leave_df[all_leave_df['target_date'] == d_str] if not all_leave_df.empty else pd.DataFrame()
+    day_ot_local = all_ot_df[all_ot_df['target_date'] == d_str] if not all_ot_df.empty else pd.DataFrame()
+    day_trades_1 = all_trades_df[all_trades_df['date_1'] == d_str] if not all_trades_df.empty else pd.DataFrame()
+    day_trades_2 = all_trades_df[all_trades_df['date_2'] == d_str] if not all_trades_df.empty else pd.DataFrame()
 
-    presence = [0] * 240
-    if p_shift == db_shift:
-        presence = [1] * 240
-    elif is_admin_member and target_date.weekday() < 5:
-        p_eff_row = dict(p)
-        p_eff_row['shift'] = p_shift
-        if is_admin_pm_active(p_eff_row, target_date.weekday()):
-            presence = [1] * 240
-        else:
-            for i in range(80):
-                presence[i] = 1
+    core_presence_map = {}
+    admin_presence_map = {}
 
-    p_leaves = all_leave_df[(all_leave_df['target_date'] == target_date_str) & (all_leave_df['name'] == name)]
-    for _, l in p_leaves.iterrows():
-        s_idx = int(round(time_to_shift_hr(l['start_time']) * 10))
-        e_idx = int(round(time_to_shift_hr(l['end_time']) * 10))
-        if float(l['total_hours']) >= 24:
-            s_idx, e_idx = 0, 240
-        elif e_idx <= s_idx:
-            e_idx += 240
-        for i in range(max(0, s_idx), min(240, e_idx)):
-            presence[i] = 0
+    def _ensure_person_vec(target_map, p_key):
+        c_key = clean_display_name(p_key)
+        if c_key not in target_map:
+            target_map[c_key] = [0] * 240
+        return target_map[c_key]
 
-    p_trades_off_1 = all_trades_df[(all_trades_df['date_1'] == target_date_str) & (all_trades_df['name_1'] == name)]
-    for _, t in p_trades_off_1.iterrows():
-        s_idx = int(round(time_to_shift_hr(t['start_time']) * 10))
-        e_idx = int(round(time_to_shift_hr(t['end_time']) * 10))
-        if float(t['total_hours']) >= 24:
-            s_idx, e_idx = 0, 240
-        elif e_idx <= s_idx:
-            e_idx += 240
-        for i in range(max(0, s_idx), min(240, e_idx)):
-            presence[i] = 0
+    # 1. Base scheduled shift & weekday Admin presence
+    for _, p in all_personnel_df.iterrows():
+        name = clean_display_name(p['name'])
+        if not is_person_active_on_date(name, d_str):
+            continue
+        p_shift, sched = get_effective_assignment_on_date(name, d_str)
+        is_core = bool(p.get('core_manning', True))
+        staffs_trucks_flag = bool(p.get('staffs_trucks', True))
+        is_admin_member = (sched.lower() == 'admin' or p_shift.upper() == 'ADMIN')
 
-    p_trades_off_2 = all_trades_df[(all_trades_df['date_2'] == target_date_str) & (all_trades_df['name_2'] == name)]
-    for _, t in p_trades_off_2.iterrows():
-        s_idx = int(round(time_to_shift_hr(t['start_time']) * 10))
-        e_idx = int(round(time_to_shift_hr(t['end_time']) * 10))
-        if float(t['total_hours']) >= 24:
-            s_idx, e_idx = 0, 240
-        elif e_idx <= s_idx:
-            e_idx += 240
-        for i in range(max(0, s_idx), min(240, e_idx)):
-            presence[i] = 0
+        if not staffs_trucks_flag:
+            continue
+        if not is_core and not is_admin_member:
+            continue
 
-    for i in range(240):
-        headcount[i] += presence[i]
+        if p_shift == d_shift:
+            vec = _ensure_person_vec(core_presence_map, name)
+            for i in range(240):
+                vec[i] = 1
+        elif is_admin_member and wk_idx < 5:
+            p_eff_row = dict(p)
+            p_eff_row['shift'] = p_shift
+            target_m = admin_presence_map if include_admin_cap_at_9 else core_presence_map
+            vec = _ensure_person_vec(target_m, name)
+            upper_bound = 240 if is_admin_pm_active(p_eff_row, wk_idx) else 80
+            for i in range(upper_bound):
+                vec[i] = 1
 
-for _, t in all_trades_df[(all_trades_df['date_1'] == target_date_str)].iterrows():
-    s_idx = int(round(time_to_shift_hr(t['start_time']) * 10))
-    e_idx = int(round(time_to_shift_hr(t['end_time']) * 10))
-    if float(t['total_hours']) >= 24:
-        s_idx, e_idx = 0, 240
-    elif e_idx <= s_idx:
-        e_idx += 240
-    for i in range(max(0, s_idx), min(240, e_idx)):
-        headcount[i] += 1
+    # 2. Apply Shift Trades (person trading off -> 0; person working trade -> 1 in core_presence_map)
+    for _, t in day_trades_1.iterrows():
+        s_idx, e_idx = get_shift_slice_bounds(t['start_time'], t['end_time'], t['total_hours'])
+        off_n = clean_display_name(t['name_1'])
+        wrk_n = clean_display_name(t['name_2'])
+        for m in (core_presence_map, admin_presence_map):
+            if off_n in m:
+                for i in range(s_idx, e_idx):
+                    m[off_n][i] = 0
+        if wrk_n:
+            w_vec = _ensure_person_vec(core_presence_map, wrk_n)
+            for i in range(s_idx, e_idx):
+                w_vec[i] = 1
+            if wrk_n in admin_presence_map:
+                for i in range(s_idx, e_idx):
+                    admin_presence_map[wrk_n][i] = 0
 
-for _, t in all_trades_df[(all_trades_df['date_2'] == target_date_str)].iterrows():
-    s_idx = int(round(time_to_shift_hr(t['start_time']) * 10))
-    e_idx = int(round(time_to_shift_hr(t['end_time']) * 10))
-    if float(t['total_hours']) >= 24:
-        s_idx, e_idx = 0, 240
-    elif e_idx <= s_idx:
-        e_idx += 240
-    for i in range(max(0, s_idx), min(240, e_idx)):
-        headcount[i] += 1
+    for _, t in day_trades_2.iterrows():
+        s_idx, e_idx = get_shift_slice_bounds(t['start_time'], t['end_time'], t['total_hours'])
+        off_n = clean_display_name(t['name_2'])
+        wrk_n = clean_display_name(t['name_1'])
+        for m in (core_presence_map, admin_presence_map):
+            if off_n in m:
+                for i in range(s_idx, e_idx):
+                    m[off_n][i] = 0
+        if wrk_n:
+            w_vec = _ensure_person_vec(core_presence_map, wrk_n)
+            for i in range(s_idx, e_idx):
+                w_vec[i] = 1
+            if wrk_n in admin_presence_map:
+                for i in range(s_idx, e_idx):
+                    admin_presence_map[wrk_n][i] = 0
 
-for _, o in all_ot_df[(all_ot_df['target_date'] == target_date_str)].iterrows():
-    s_idx = int(round(time_to_shift_hr(o['start_time']) * 10))
-    e_idx = int(round(time_to_shift_hr(o['end_time']) * 10))
-    if float(o['total_hours']) >= 24:
-        s_idx, e_idx = 0, 240
-    elif e_idx <= s_idx:
-        e_idx += 240
-    for i in range(max(0, s_idx), min(240, e_idx)):
-        headcount[i] += 1
+    # 3. Apply Overtime / Guard Duty (clamped to 1 per person; moves any overlapping Admin slice into core)
+    for idx_ot, o in day_ot_local.iterrows():
+        s_idx, e_idx = get_shift_slice_bounds(o['start_time'], o['end_time'], o['total_hours'])
+        ot_n = clean_display_name(o['name'])
+        if not ot_n:
+            ot_n = f"__ot_{idx_ot}"
+        o_vec = _ensure_person_vec(core_presence_map, ot_n)
+        for i in range(s_idx, e_idx):
+            o_vec[i] = 1
+        if ot_n in admin_presence_map:
+            for i in range(s_idx, e_idx):
+                admin_presence_map[ot_n][i] = 0
+
+    # 4. Apply Leave LAST so any person on leave during [s_idx, e_idx] is strictly 0 in all maps
+    for _, l in day_leaves_local.iterrows():
+        s_idx, e_idx = get_shift_slice_bounds(l['start_time'], l['end_time'], l['total_hours'])
+        lv_n = clean_display_name(l['name'])
+        for m in (core_presence_map, admin_presence_map):
+            if lv_n in m:
+                for i in range(s_idx, e_idx):
+                    m[lv_n][i] = 0
+
+    # 5. Sum clamped [0/1] per-person vectors across all 240 slices
+    hc = [0] * 240
+    for vec in core_presence_map.values():
+        for i in range(240):
+            if vec[i]:
+                hc[i] += 1
+
+    if include_admin_cap_at_9 and admin_presence_map:
+        for i in range(240):
+            if hc[i] < 9:
+                avail_adm = sum(1 for avec in admin_presence_map.values() if avec[i])
+                hc[i] += min(9 - hc[i], avail_adm)
+
+    return hc
+
+
+headcount = compute_date_skyline_headcount(target_date, include_admin_cap_at_9=False)
 
 shortage = [0] * 240
 for i in range(240):
@@ -4168,7 +4691,7 @@ if selected_page == "📋 Daily Roster":
             finally:
                 conn.close()
             st.success("Roster successfully locked!")
-            time.sleep(1)
+            time.sleep(0.4)
             st.rerun()
 
         if rm_col2.button("🔓 Unlock All Seats on This Date", use_container_width=True):
@@ -4181,7 +4704,7 @@ if selected_page == "📋 Daily Roster":
             finally:
                 conn.close()
             st.success("All manual seat locks cleared for this date!")
-            time.sleep(1)
+            time.sleep(0.4)
             st.rerun()
 
         st.markdown("<br>", unsafe_allow_html=True)
@@ -4267,7 +4790,7 @@ if selected_page == "📋 Daily Roster":
                         finally:
                             conn.close()
                         st.success(f"Saved override for {o_name} ({period_labels[o_period]}).")
-                        time.sleep(0.8)
+                        time.sleep(0.4)
                         st.rerun()
 
         with ov_col2:
@@ -4295,9 +4818,8 @@ if selected_page == "📋 Daily Roster":
         st.markdown("##### ⚠️ Seat Eligibility & Restrictions")
         st.caption("Select any firefighter to customize which seat assignments they are eligible for (including ARO, Officer seats, Structural Drivers, Backseats, Crash Trucks, and Tanker). **Checked = Eligible, Unchecked = Ineligible.**")
 
-        rest_col1, rest_col2 = st.columns([1.2, 1])
-        with rest_col1:
-            # Keep firefighter selector outside the form so switching members immediately loads their current checkboxes
+        @_ui_fragment
+        def _render_seat_eligibility_selector():
             rest_candidates = on_duty_dropdown_list + [n for n in all_names if n not in on_duty_dropdown_list]
             r_person = st.selectbox("Select Firefighter", rest_candidates, key="rest_p_sel")
             curr_p_blocked = get_person_blocked_seats(r_person)
@@ -4318,10 +4840,17 @@ if selected_page == "📋 Daily Roster":
                     conn = get_db_connection()
                     try:
                         c = conn.cursor()
-                        c.execute(
-                            "UPDATE Personnel SET Seat_Restriction = %s, Restriction_Note = %s WHERE Name = %s",
-                            (encoded_rest, clean_note, r_person)
-                        )
+                        r_p_rows = all_personnel_df[all_personnel_df['name'] == r_person]
+                        if not r_p_rows.empty and 'id' in r_p_rows.columns:
+                            c.execute(
+                                "UPDATE Personnel SET Seat_Restriction = %s, Restriction_Note = %s WHERE id = %s",
+                                (encoded_rest, clean_note, int(r_p_rows.iloc[0]['id']))
+                            )
+                        else:
+                            c.execute(
+                                "UPDATE Personnel SET Seat_Restriction = %s, Restriction_Note = %s WHERE Name = %s",
+                                (encoded_rest, clean_note, r_person)
+                            )
                         action_lbl = "Seat Restriction Cleared" if encoded_rest == "None" else "Seat Eligibility Updated"
                         log_audit_event(
                             c,
@@ -4333,8 +4862,12 @@ if selected_page == "📋 Daily Roster":
                     finally:
                         conn.close()
                     st.success(f"Updated seat eligibility for {r_person}!")
-                    time.sleep(0.8)
-                    st.rerun()
+                    time.sleep(0.5)
+                    trigger_full_rerun()
+
+        rest_col1, rest_col2 = st.columns([1.2, 1])
+        with rest_col1:
+            _render_seat_eligibility_selector()
 
         with rest_col2:
             restricted_df = all_personnel_df[all_personnel_df['seat_restriction'].apply(lambda v: len(parse_blocked_seats(v)) > 0)].sort_values(by=['shift', 'seniority'])
@@ -4351,14 +4884,20 @@ if selected_page == "📋 Daily Roster":
                             f"⚠️ **{rp['name']}**{on_duty_tag}  \n"
                             f"`{rest_disp}`{note_line}"
                         )
-                        if rc2.button("✅ All Eligible", key=f"clr_rest_{rp['name']}", use_container_width=True, help="Check all seats and restore to normal rotation"):
+                        if rc2.button("✅ All Eligible", key=f"clr_rest_{rp.get('id', rp['name'])}", use_container_width=True, help="Check all seats and restore to normal rotation"):
                             conn = get_db_connection()
                             try:
                                 c = conn.cursor()
-                                c.execute(
-                                    "UPDATE Personnel SET Seat_Restriction = 'None', Restriction_Note = '' WHERE Name = %s",
-                                    (rp['name'],)
-                                )
+                                if 'id' in rp and pd.notna(rp['id']):
+                                    c.execute(
+                                        "UPDATE Personnel SET Seat_Restriction = 'None', Restriction_Note = '' WHERE id = %s",
+                                        (int(rp['id']),)
+                                    )
+                                else:
+                                    c.execute(
+                                        "UPDATE Personnel SET Seat_Restriction = 'None', Restriction_Note = '' WHERE Name = %s",
+                                        (rp['name'],)
+                                    )
                                 log_audit_event(c, "Seat Restriction Cleared", target_date_str, f"Restored {rp['name']} to all seats eligible")
                                 conn.commit()
                             finally:
@@ -4372,11 +4911,8 @@ if selected_page == "📋 Daily Roster":
 elif selected_page == "⏱️ Overtime Roster":
     st.subheader("⏱️ Overtime Roster Management")
 
-    conn = get_db_connection()
-    try:
-        df_ot = pd.read_sql("SELECT * FROM Overtime_Buckets", conn)
-    finally:
-        conn.close()
+    _ot_b_cached, _ot_arch_cached = load_ot_buckets_and_archives_cached()
+    df_ot = _ot_b_cached.copy()
 
     df_ot.columns = [c.capitalize() for c in df_ot.columns]
     df_ot = df_ot.sort_values(by=['Contact', 'Current_hours', 'Seniority'], ascending=[True, True, True]).reset_index(drop=True)
@@ -4475,13 +5011,22 @@ elif selected_page == "⏱️ Overtime Roster":
                         )
                     if updates:
                         c.executemany("UPDATE Overtime_Buckets SET Current_Hours = %s WHERE Name = %s", updates)
+                    skipped_dup_ot = []
                     if ot_log_inserts:
-                        c.executemany(
-                            "INSERT INTO Overtime_Log (Target_Date, Name, OT_Type, Start_Time, End_Time, Total_Hours) VALUES (%s, %s, %s, %s, %s, %s)",
-                            ot_log_inserts
-                        )
+                        filtered_ot_inserts = []
+                        for ins_dt, ins_nm, ins_tp, ins_st, ins_et, ins_hr in ot_log_inserts:
+                            if find_overlapping_entries(c, "Overtime_Log", ins_dt, ins_nm, ins_st, ins_et, ins_hr):
+                                skipped_dup_ot.append(ins_nm)
+                            else:
+                                filtered_ot_inserts.append((ins_dt, ins_nm, ins_tp, ins_st, ins_et, ins_hr))
+                        if filtered_ot_inserts:
+                            c.executemany(
+                                "INSERT INTO Overtime_Log (Target_Date, Name, OT_Type, Start_Time, End_Time, Total_Hours) VALUES (%s, %s, %s, %s, %s, %s)",
+                                filtered_ot_inserts
+                            )
                     awarded_list = edited_df[edited_df['Awarded']]['Name'].tolist()
                     charged_list = edited_df[edited_df['Charged']]['Name'].tolist()
+                    mark_past_dates_for_resync(c, [worked_date_str])
                     log_audit_event(
                         c,
                         "OT Callout Processed",
@@ -4491,18 +5036,16 @@ elif selected_page == "⏱️ Overtime Roster":
                     conn.commit()
                 finally:
                     conn.close()
+                if skipped_dup_ot:
+                    st.warning(f"⚠️ Skipped adding {', '.join(skipped_dup_ot)} to the Daily Overtime Log (overlapping OT already logged on {worked_date_str}).")
                 st.success(f"Callout successfully processed! Snapshot saved as {archive_stamp}.")
-                time.sleep(2)
+                time.sleep(1.5 if skipped_dup_ot else 0.4)
                 st.rerun()
 
     # --- ARCHIVES OUTSIDE ADMIN LOOP (PUBLIC VISIBILITY) ---
     st.divider()
     st.subheader("🗄️ Callout Archives")
-    conn = get_db_connection()
-    try:
-        archive_df = pd.read_sql("SELECT * FROM OT_Archive ORDER BY id DESC", conn)
-    finally:
-        conn.close()
+    archive_df = _ot_arch_cached.copy()
 
     if not archive_df.empty:
         archive_df.columns = [c.lower() for c in archive_df.columns]
@@ -4604,26 +5147,36 @@ elif selected_page == "📅 Leave Calendar":
                             else:
                                 cl_hours = calc_hours(cl_start, cl_end)
                             unlocked_all = []
+                            conflict_msgs = []
                             conn = get_db_connection()
                             try:
                                 c = conn.cursor()
-                                inserts = [(d, cl_name, cl_type, cl_start, cl_end, cl_hours) for d in dates_to_log]
-                                c.executemany(
-                                    "INSERT INTO Leave_Ledger (Target_Date, Name, Leave_Type, Start_Time, End_Time, Total_Hours) VALUES (%s, %s, %s, %s, %s, %s)",
-                                    inserts
-                                )
                                 for d in dates_to_log:
-                                    u_seats, _ = unlock_seats_for_leave(c, d, cl_name, cl_start, cl_end, cl_hours)
-                                    unlocked_all.extend(u_seats)
-                                date_span_str = f"{dates_to_log[0]} to {dates_to_log[-1]}" if len(dates_to_log) > 1 else dates_to_log[0]
-                                log_audit_event(c, "Leave Logged", date_span_str, f"Logged {cl_type} for {cl_name} via Calendar: {len(dates_to_log)} shift(s) ({cl_start}-{cl_end}, {cl_hours}h/shift)")
-                                conn.commit()
+                                    ov_c = find_overlapping_entries(c, "Leave_Ledger", d, cl_name, cl_start, cl_end, cl_hours)
+                                    if ov_c:
+                                        conflict_msgs.append(f"{d}: {', '.join(ov_c)}")
+                                if not conflict_msgs:
+                                    inserts = [(d, cl_name, cl_type, cl_start, cl_end, cl_hours) for d in dates_to_log]
+                                    c.executemany(
+                                        "INSERT INTO Leave_Ledger (Target_Date, Name, Leave_Type, Start_Time, End_Time, Total_Hours) VALUES (%s, %s, %s, %s, %s, %s)",
+                                        inserts
+                                    )
+                                    for d in dates_to_log:
+                                        u_seats, _ = unlock_seats_for_leave(c, d, cl_name, cl_start, cl_end, cl_hours)
+                                        unlocked_all.extend(u_seats)
+                                    date_span_str = f"{dates_to_log[0]} to {dates_to_log[-1]}" if len(dates_to_log) > 1 else dates_to_log[0]
+                                    mark_past_dates_for_resync(c, dates_to_log)
+                                    log_audit_event(c, "Leave Logged", date_span_str, f"Logged {cl_type} for {cl_name} via Calendar: {len(dates_to_log)} shift(s) ({cl_start}-{cl_end}, {cl_hours}h/shift)")
+                                    conn.commit()
                             finally:
                                 conn.close()
-                            unlock_msg = f" Auto-unlocked seat(s) to Auto: {', '.join(unlocked_all)}." if unlocked_all else ""
-                            st.success(f"Logged {len(dates_to_log)} shift(s) of leave for {cl_name}.{unlock_msg}")
-                            time.sleep(0.8)
-                            st.rerun()
+                            if conflict_msgs:
+                                st.error(f"⚠️ Duplicate / Overlapping Leave blocked for {cl_name} — already logged on: {'; '.join(conflict_msgs)}")
+                            else:
+                                unlock_msg = f" Auto-unlocked seat(s) to Auto: {', '.join(unlocked_all)}." if unlocked_all else ""
+                                st.success(f"Logged {len(dates_to_log)} shift(s) of leave for {cl_name}.{unlock_msg}")
+                                time.sleep(0.4)
+                                st.rerun()
 
             with q_col2:
                 st.markdown("##### 💰 Enter Overtime")
@@ -4646,20 +5199,28 @@ elif selected_page == "📅 Leave Calendar":
                                 co_start, co_end, co_hours = "0700", "0700", 24.0
                             else:
                                 co_hours = calc_hours(co_start, co_end)
+                            co_dt_str = co_date.strftime("%Y-%m-%d")
+                            ot_conflicts = []
                             conn = get_db_connection()
                             try:
                                 c = conn.cursor()
-                                c.execute(
-                                    "INSERT INTO Overtime_Log (Target_Date, Name, OT_Type, Start_Time, End_Time, Total_Hours) VALUES (%s, %s, %s, %s, %s, %s)",
-                                    (co_date.strftime("%Y-%m-%d"), final_o_name, co_type, co_start, co_end, co_hours)
-                                )
-                                log_audit_event(c, "Overtime Logged", co_date.strftime("%Y-%m-%d"), f"Logged {co_type} for {final_o_name} via Calendar ({co_start}-{co_end}, {co_hours}h)")
-                                conn.commit()
+                                ot_conflicts = find_overlapping_entries(c, "Overtime_Log", co_dt_str, final_o_name, co_start, co_end, co_hours)
+                                if not ot_conflicts:
+                                    c.execute(
+                                        "INSERT INTO Overtime_Log (Target_Date, Name, OT_Type, Start_Time, End_Time, Total_Hours) VALUES (%s, %s, %s, %s, %s, %s)",
+                                        (co_dt_str, final_o_name, co_type, co_start, co_end, co_hours)
+                                    )
+                                    mark_past_dates_for_resync(c, [co_dt_str])
+                                    log_audit_event(c, "Overtime Logged", co_dt_str, f"Logged {co_type} for {final_o_name} via Calendar ({co_start}-{co_end}, {co_hours}h)")
+                                    conn.commit()
                             finally:
                                 conn.close()
-                            st.success(f"Logged OT for {final_o_name}.")
-                            time.sleep(0.8)
-                            st.rerun()
+                            if ot_conflicts:
+                                st.error(f"⚠️ Duplicate / Overlapping Overtime blocked for {final_o_name} on {co_dt_str}: {', '.join(ot_conflicts)}")
+                            else:
+                                st.success(f"Logged OT for {final_o_name}.")
+                                time.sleep(0.4)
+                                st.rerun()
 
             with q_col3:
                 st.markdown("##### 🔀 Enter Shift Trade")
@@ -4694,11 +5255,12 @@ elif selected_page == "📅 Leave Calendar":
                                     f"{ct_date1.strftime('%Y-%m-%d')} / {ct_date2.strftime('%Y-%m-%d')}",
                                     f"Trade via Calendar: {ct_name1} ({ct_date1.strftime('%Y-%m-%d')}) <-> {ct_name2} ({ct_date2.strftime('%Y-%m-%d')}) ({ct_start}-{ct_end}, {ct_hours}h)"
                                 )
+                                mark_past_dates_for_resync(c, [ct_date1.strftime("%Y-%m-%d"), ct_date2.strftime("%Y-%m-%d")])
                                 conn.commit()
                             finally:
                                 conn.close()
                             st.success(f"Logged Trade: {ct_name1} and {ct_name2}.")
-                            time.sleep(0.8)
+                            time.sleep(0.4)
                             st.rerun()
 
     st.divider()
@@ -4740,33 +5302,22 @@ elif selected_page == "📅 Leave Calendar":
                                     'Start_Time': t['start_time'], 'End_Time': t['end_time'], 'Total_Hours': t['total_hours']
                                 })
 
-                    core_names = [
-                        r['name'] for _, r in all_personnel_df.iterrows()
-                        if bool(r.get('core_manning', True))
-                        and bool(r.get('staffs_trucks', True))
-                        and is_person_active_on_date(r['name'], date_str)
-                        and get_effective_assignment_on_date(r['name'], date_str)[0] == day_shift
-                    ]
+                    day_hc = compute_date_skyline_headcount(current_date, include_admin_cap_at_9=True)
+                    min_manning_day = min(day_hc) if day_hc else 0
+                    am_manning_cal = day_hc[0] if day_hc else 0
+                    pm_manning_cal = day_hc[80] if len(day_hc) > 80 else am_manning_cal
 
-                    full_day_leaves = [l['name'] for _, l in day_leave.iterrows() if float(l['total_hours']) >= 24.0] if not day_leave.empty else []
-                    full_day_trade_offs = [t['Off_Name'] for t in day_trades if float(t['Total_Hours']) >= 24.0]
-
-                    core_on_leave = len([n for n in full_day_leaves if n in core_names])
-                    core_trading_off = len([n for n in full_day_trade_offs if n in core_names])
-                    est_manning = len(core_names) - core_on_leave - core_trading_off + len(day_ot) + len(day_trades)
-
-                    if est_manning < 9 and current_date.weekday() < 5:
-                        admin_names_list = [
-                            r['name'] for _, r in all_personnel_df.iterrows()
-                            if bool(r.get('staffs_trucks', True))
-                            and is_person_active_on_date(r['name'], date_str)
-                            and get_effective_assignment_on_date(r['name'], date_str)[0] == 'ADMIN'
-                        ]
-                        admins_on_leave = len([n for n in full_day_leaves if n in admin_names_list]) + len([n for n in full_day_trade_offs if n in admin_names_list])
-                        available_admins = max(0, len(admin_names_list) - admins_on_leave)
-                        est_manning += min((9 - est_manning), available_admins)
-
-                    manning_color = "green" if est_manning >= 9 else "red"
+                    if min_manning_day < 9:
+                        manning_color = "red"
+                        if am_manning_cal != pm_manning_cal and min_manning_day in (am_manning_cal, pm_manning_cal):
+                            cal_manning_disp = f"{am_manning_cal} ➔ {pm_manning_cal}"
+                        elif min_manning_day < min(am_manning_cal, pm_manning_cal):
+                            cal_manning_disp = f"{min_manning_day} (Low)"
+                        else:
+                            cal_manning_disp = str(min_manning_day)
+                    else:
+                        manning_color = "green"
+                        cal_manning_disp = str(am_manning_cal) if am_manning_cal == pm_manning_cal else f"{am_manning_cal} ➔ {pm_manning_cal}"
 
                     day_transfers_eff = shift_transfers_df[shift_transfers_df['effective_date'] == date_str] if not shift_transfers_df.empty else pd.DataFrame()
                     day_new_starts = all_personnel_df[all_personnel_df['start_date'] == date_str] if not all_personnel_df.empty else pd.DataFrame()
@@ -4774,7 +5325,7 @@ elif selected_page == "📅 Leave Calendar":
                     with st.container(border=True):
                         st.markdown(
                             f"<div style='background-color:{shift_color}; color:white; padding: 6px 4px; border-radius: 4px; font-size: 1.25em; font-weight: 800; margin-bottom: 6px; text-align: center;'>{day} | {shift_name}</div>"
-                            f"<div style='color:{manning_color}; font-size:1.0em; font-weight:bold; margin-bottom: 4px; text-align: center;'>Manning: {est_manning}</div>",
+                            f"<div style='color:{manning_color}; font-size:1.0em; font-weight:bold; margin-bottom: 4px; text-align: center;'>Manning: {cal_manning_disp}</div>",
                             unsafe_allow_html=True
                         )
                         if not day_transfers_eff.empty:
@@ -4821,24 +5372,32 @@ elif selected_page == "📅 Leave Calendar":
                                                     new_s, new_e = ed_l_s.strip(), ed_l_e.strip()
                                                     new_h = calc_hours(new_s, new_e)
                                                 new_d_str = ed_l_dt.strftime("%Y-%m-%d")
+                                                ed_l_conflicts = []
                                                 conn = get_db_connection()
                                                 try:
                                                     c = conn.cursor()
-                                                    c.execute(
-                                                        "UPDATE Leave_Ledger SET Target_Date=%s, Name=%s, Leave_Type=%s, Start_Time=%s, End_Time=%s, Total_Hours=%s WHERE id=%s",
-                                                        (new_d_str, ed_l_name, ed_l_type, new_s, new_e, new_h, l['id'])
-                                                    )
-                                                    unlock_seats_for_leave(c, new_d_str, ed_l_name, new_s, new_e, new_h)
-                                                    log_audit_event(c, "Leave Edited", new_d_str, f"Edited leave for {ed_l_name}: {ed_l_type} ({new_s}-{new_e}, {new_h}h)")
-                                                    conn.commit()
+                                                    ed_l_conflicts = find_overlapping_entries(c, "Leave_Ledger", new_d_str, ed_l_name, new_s, new_e, new_h, exclude_id=l['id'])
+                                                    if not ed_l_conflicts:
+                                                        c.execute(
+                                                            "UPDATE Leave_Ledger SET Target_Date=%s, Name=%s, Leave_Type=%s, Start_Time=%s, End_Time=%s, Total_Hours=%s WHERE id=%s",
+                                                            (new_d_str, ed_l_name, ed_l_type, new_s, new_e, new_h, l['id'])
+                                                        )
+                                                        unlock_seats_for_leave(c, new_d_str, ed_l_name, new_s, new_e, new_h)
+                                                        mark_past_dates_for_resync(c, [date_str, new_d_str])
+                                                        log_audit_event(c, "Leave Edited", new_d_str, f"Edited leave for {ed_l_name}: {ed_l_type} ({new_s}-{new_e}, {new_h}h)")
+                                                        conn.commit()
                                                 finally:
                                                     conn.close()
-                                                st.rerun()
+                                                if ed_l_conflicts:
+                                                    st.error(f"⚠️ Overlapping Leave exists for {ed_l_name} on {new_d_str}: {', '.join(ed_l_conflicts)}")
+                                                else:
+                                                    st.rerun()
                                         if st.button("🗑️ Cancel Leave", key=f"del_leave_{l['id']}", use_container_width=True):
                                             conn = get_db_connection()
                                             try:
                                                 c = conn.cursor()
                                                 c.execute("DELETE FROM Leave_Ledger WHERE id = %s", (l['id'],))
+                                                mark_past_dates_for_resync(c, [date_str])
                                                 log_audit_event(c, "Leave Cancelled", date_str, f"Cancelled {l['leave_type']} for {l['name']} ({l['start_time']}-{l['end_time']}, {hrs}h)")
                                                 conn.commit()
                                             finally:
@@ -4871,23 +5430,31 @@ elif selected_page == "📅 Leave Calendar":
                                                     new_s, new_e = ed_o_s.strip(), ed_o_e.strip()
                                                     new_h = calc_hours(new_s, new_e)
                                                 new_d_str = ed_o_dt.strftime("%Y-%m-%d")
+                                                ed_o_conflicts = []
                                                 conn = get_db_connection()
                                                 try:
                                                     c = conn.cursor()
-                                                    c.execute(
-                                                        "UPDATE Overtime_Log SET Target_Date=%s, Name=%s, OT_Type=%s, Start_Time=%s, End_Time=%s, Total_Hours=%s WHERE id=%s",
-                                                        (new_d_str, ed_o_name, ed_o_type, new_s, new_e, new_h, o['id'])
-                                                    )
-                                                    log_audit_event(c, "Overtime Edited", new_d_str, f"Edited OT for {ed_o_name}: {ed_o_type} ({new_s}-{new_e}, {new_h}h)")
-                                                    conn.commit()
+                                                    ed_o_conflicts = find_overlapping_entries(c, "Overtime_Log", new_d_str, ed_o_name, new_s, new_e, new_h, exclude_id=o['id'])
+                                                    if not ed_o_conflicts:
+                                                        c.execute(
+                                                            "UPDATE Overtime_Log SET Target_Date=%s, Name=%s, OT_Type=%s, Start_Time=%s, End_Time=%s, Total_Hours=%s WHERE id=%s",
+                                                            (new_d_str, ed_o_name, ed_o_type, new_s, new_e, new_h, o['id'])
+                                                        )
+                                                        mark_past_dates_for_resync(c, [date_str, new_d_str])
+                                                        log_audit_event(c, "Overtime Edited", new_d_str, f"Edited OT for {ed_o_name}: {ed_o_type} ({new_s}-{new_e}, {new_h}h)")
+                                                        conn.commit()
                                                 finally:
                                                     conn.close()
-                                                st.rerun()
+                                                if ed_o_conflicts:
+                                                    st.error(f"⚠️ Overlapping OT exists for {ed_o_name} on {new_d_str}: {', '.join(ed_o_conflicts)}")
+                                                else:
+                                                    st.rerun()
                                         if st.button("🗑️ Cancel OT", key=f"del_ot_{o['id']}", use_container_width=True):
                                             conn = get_db_connection()
                                             try:
                                                 c = conn.cursor()
                                                 c.execute("DELETE FROM Overtime_Log WHERE id = %s", (o['id'],))
+                                                mark_past_dates_for_resync(c, [date_str])
                                                 log_audit_event(c, "Overtime Cancelled", date_str, f"Cancelled {o['ot_type']} OT for {o['name']} ({o['start_time']}-{o['end_time']}, {hrs}h)")
                                                 conn.commit()
                                             finally:
@@ -4937,6 +5504,7 @@ elif selected_page == "📅 Leave Calendar":
                                                         "UPDATE Shift_Trades_V3 SET Date_1=%s, Name_1=%s, Date_2=%s, Name_2=%s, Start_Time=%s, End_Time=%s, Total_Hours=%s WHERE id=%s",
                                                         (d1_s, ed_t_n1, d2_s, ed_t_n2, new_s, new_e, new_h, t['id'])
                                                     )
+                                                    mark_past_dates_for_resync(c, [str(tr_row['date_1']), str(tr_row['date_2']), d1_s, d2_s])
                                                     log_audit_event(c, "Shift Trade Edited", f"{d1_s} / {d2_s}", f"Edited Trade: {ed_t_n1} ({d1_s}) <-> {ed_t_n2} ({d2_s}) ({new_s}-{new_e}, {new_h}h)")
                                                     conn.commit()
                                                 finally:
@@ -4947,6 +5515,7 @@ elif selected_page == "📅 Leave Calendar":
                                         try:
                                             c = conn.cursor()
                                             c.execute("DELETE FROM Shift_Trades_V3 WHERE id = %s", (t['id'],))
+                                            mark_past_dates_for_resync(c, [date_str] + (all_trades_df[all_trades_df['id'] == t['id']][['date_1', 'date_2']].values.flatten().tolist() if not all_trades_df.empty else []))
                                             log_audit_event(c, "Shift Trade Cancelled", date_str, f"Cancelled Trade: {t['Off_Name']} <-> {t['Work_Name']} ({hrs}h)")
                                             conn.commit()
                                         finally:
@@ -5111,7 +5680,7 @@ elif selected_page == "📆 Training & Events":
                             finally:
                                 conn.close()
                             st.success("Event added!")
-                            time.sleep(0.8)
+                            time.sleep(0.4)
                             st.rerun()
             with ev_col2:
                 st.markdown(f"#### **Events on {target_date_str}:**")
@@ -5205,7 +5774,7 @@ elif selected_page == "📆 Training & Events":
                         finally:
                             conn.close()
                         st.success(f"✅ Imported **{len(to_insert)}** events into the Training Calendar! ({skipped_dupes} duplicates skipped)")
-                        time.sleep(1.5)
+                        time.sleep(0.4)
                         st.rerun()
 
                 with st.expander("👀 Preview Built-In 2027 B-Shift Schedule (166 Events)"):
@@ -5291,7 +5860,7 @@ elif selected_page == "📆 Training & Events":
                                     finally:
                                         conn.close()
                                     st.success(f"✅ Imported **{len(ins_rows)}** events from `{up_sched_file.name}`! ({sk_cnt} duplicates skipped)")
-                                    time.sleep(1.5)
+                                    time.sleep(0.4)
                                     st.rerun()
                         except Exception as xls_err:
                             st.error(f"Could not read Excel schedule: {xls_err}")
@@ -5390,26 +5959,36 @@ elif selected_page == "✍️ Data Entry" and is_admin:
                             l_hours = calc_hours(l_start, l_end)
 
                         unlocked_all = []
+                        de_l_conflicts = []
                         conn = get_db_connection()
                         try:
                             c = conn.cursor()
-                            inserts = [(d, l_name, l_type, l_start, l_end, l_hours) for d in dates_to_log]
-                            c.executemany(
-                                "INSERT INTO Leave_Ledger (Target_Date, Name, Leave_Type, Start_Time, End_Time, Total_Hours) VALUES (%s, %s, %s, %s, %s, %s)",
-                                inserts
-                            )
                             for d in dates_to_log:
-                                u_seats, _ = unlock_seats_for_leave(c, d, l_name, l_start, l_end, l_hours)
-                                unlocked_all.extend(u_seats)
-                            date_span_str = f"{dates_to_log[0]} to {dates_to_log[-1]}" if len(dates_to_log) > 1 else dates_to_log[0]
-                            log_audit_event(c, "Leave Logged", date_span_str, f"Logged {l_type} for {l_name}: {len(dates_to_log)} shift(s) ({l_start}-{l_end}, {l_hours}h/shift)")
-                            conn.commit()
+                                ov_c = find_overlapping_entries(c, "Leave_Ledger", d, l_name, l_start, l_end, l_hours)
+                                if ov_c:
+                                    de_l_conflicts.append(f"{d}: {', '.join(ov_c)}")
+                            if not de_l_conflicts:
+                                inserts = [(d, l_name, l_type, l_start, l_end, l_hours) for d in dates_to_log]
+                                c.executemany(
+                                    "INSERT INTO Leave_Ledger (Target_Date, Name, Leave_Type, Start_Time, End_Time, Total_Hours) VALUES (%s, %s, %s, %s, %s, %s)",
+                                    inserts
+                                )
+                                for d in dates_to_log:
+                                    u_seats, _ = unlock_seats_for_leave(c, d, l_name, l_start, l_end, l_hours)
+                                    unlocked_all.extend(u_seats)
+                                date_span_str = f"{dates_to_log[0]} to {dates_to_log[-1]}" if len(dates_to_log) > 1 else dates_to_log[0]
+                                mark_past_dates_for_resync(c, dates_to_log)
+                                log_audit_event(c, "Leave Logged", date_span_str, f"Logged {l_type} for {l_name}: {len(dates_to_log)} shift(s) ({l_start}-{l_end}, {l_hours}h/shift)")
+                                conn.commit()
                         finally:
                             conn.close()
-                        unlock_msg = f" Auto-unlocked seat(s) to Auto: {', '.join(unlocked_all)}." if unlocked_all else ""
-                        st.success(f"Logged {len(dates_to_log)} shift(s) of leave for {l_name}.{unlock_msg}")
-                        time.sleep(1)
-                        st.rerun()
+                        if de_l_conflicts:
+                            st.error(f"⚠️ Duplicate / Overlapping Leave blocked for {l_name} — already logged on: {'; '.join(de_l_conflicts)}")
+                        else:
+                            unlock_msg = f" Auto-unlocked seat(s) to Auto: {', '.join(unlocked_all)}." if unlocked_all else ""
+                            st.success(f"Logged {len(dates_to_log)} shift(s) of leave for {l_name}.{unlock_msg}")
+                            time.sleep(0.4)
+                            st.rerun()
 
     # ----------------------------------------
     # TAB 2: ENTER OVERTIME
@@ -5438,20 +6017,28 @@ elif selected_page == "✍️ Data Entry" and is_admin:
                         else:
                             o_hours = calc_hours(o_start, o_end)
 
+                        o_dt_str = o_date.strftime("%Y-%m-%d")
+                        de_ot_conflicts = []
                         conn = get_db_connection()
                         try:
                             c = conn.cursor()
-                            c.execute(
-                                "INSERT INTO Overtime_Log (Target_Date, Name, OT_Type, Start_Time, End_Time, Total_Hours) VALUES (%s, %s, %s, %s, %s, %s)",
-                                (o_date.strftime("%Y-%m-%d"), final_name, o_type, o_start, o_end, o_hours)
-                            )
-                            log_audit_event(c, "Overtime Logged", o_date.strftime("%Y-%m-%d"), f"Logged {o_type} for {final_name} ({o_start}-{o_end}, {o_hours}h)")
-                            conn.commit()
+                            de_ot_conflicts = find_overlapping_entries(c, "Overtime_Log", o_dt_str, final_name, o_start, o_end, o_hours)
+                            if not de_ot_conflicts:
+                                c.execute(
+                                    "INSERT INTO Overtime_Log (Target_Date, Name, OT_Type, Start_Time, End_Time, Total_Hours) VALUES (%s, %s, %s, %s, %s, %s)",
+                                    (o_dt_str, final_name, o_type, o_start, o_end, o_hours)
+                                )
+                                mark_past_dates_for_resync(c, [o_dt_str])
+                                log_audit_event(c, "Overtime Logged", o_dt_str, f"Logged {o_type} for {final_name} ({o_start}-{o_end}, {o_hours}h)")
+                                conn.commit()
                         finally:
                             conn.close()
-                        st.success(f"Logged OT for {final_name}.")
-                        time.sleep(1)
-                        st.rerun()
+                        if de_ot_conflicts:
+                            st.error(f"⚠️ Duplicate / Overlapping Overtime blocked for {final_name} on {o_dt_str}: {', '.join(de_ot_conflicts)}")
+                        else:
+                            st.success(f"Logged OT for {final_name}.")
+                            time.sleep(0.4)
+                            st.rerun()
 
     # ----------------------------------------
     # TAB 3: SHIFT TRADES
@@ -5496,11 +6083,12 @@ elif selected_page == "✍️ Data Entry" and is_admin:
                                 f"{t_date1.strftime('%Y-%m-%d')} / {t_date2.strftime('%Y-%m-%d')}",
                                 f"Trade: {t_name1} ({t_date1.strftime('%Y-%m-%d')}) <-> {t_name2} ({t_date2.strftime('%Y-%m-%d')}) ({t_start}-{t_end}, {t_hours}h)"
                             )
+                            mark_past_dates_for_resync(c, [t_date1.strftime("%Y-%m-%d"), t_date2.strftime("%Y-%m-%d")])
                             conn.commit()
                         finally:
                             conn.close()
                         st.success(f"Logged Trade: {t_name1} and {t_name2}.")
-                        time.sleep(1)
+                        time.sleep(0.4)
                         st.rerun()
 
     # ----------------------------------------
@@ -5551,7 +6139,7 @@ elif selected_page == "✍️ Data Entry" and is_admin:
                         conn.close()
                     recalculate_ff_seniority()
                     st.success(f"✅ Synced certifications & hire dates for {cnt} personnel records and recalculated seniority!")
-                    time.sleep(1.5)
+                    time.sleep(0.4)
                     st.rerun()
             with sync_c2:
                 st.markdown("**Upload Updated Certifications Excel File (`.xlsx`)**")
@@ -5604,7 +6192,7 @@ elif selected_page == "✍️ Data Entry" and is_admin:
                                 conn.close()
                             recalculate_ff_seniority()
                             st.success(f"✅ Imported and synced {cnt} personnel records from uploaded sheet!")
-                            time.sleep(1.5)
+                            time.sleep(0.4)
                             st.rerun()
                         except Exception as up_err:
                             st.error(f"Error importing sheet: {up_err}")
@@ -5713,157 +6301,181 @@ elif selected_page == "✍️ Data Entry" and is_admin:
 
                         recalculate_ff_seniority()
                         st.success(f"{a_name} added successfully! Seniority auto-adjusted.")
-                        time.sleep(1)
+                        time.sleep(0.4)
                         st.rerun()
 
         with col_edit:
             st.markdown("##### ✏️ Edit or Remove Personnel")
-            edit_target = st.selectbox("Select Personnel to Edit", ["-- Select --"] + all_names)
 
-            if edit_target != "-- Select --":
-                target_data = all_personnel_df[all_personnel_df['name'] == edit_target].iloc[0]
+            @_ui_fragment
+            def _render_edit_personnel_panel():
+                p_sorted_edit = all_personnel_df.sort_values(by=['name', 'shift', 'id']).reset_index(drop=True)
+                name_counts_edit = p_sorted_edit['name'].value_counts().to_dict()
+                edit_id_options = [None]
+                edit_id_labels = {None: "-- Select --"}
+                for _, p_erow in p_sorted_edit.iterrows():
+                    pid_val = int(p_erow['id'])
+                    p_nm = str(p_erow['name'])
+                    p_sh = str(p_erow.get('shift', ''))
+                    lbl = f"{p_nm} ({p_sh}-Shift | ID #{pid_val})" if name_counts_edit.get(p_nm, 0) > 1 else p_nm
+                    edit_id_options.append(pid_val)
+                    edit_id_labels[pid_val] = lbl
 
-                try:
-                    curr_hire = datetime.datetime.strptime(str(target_data.get('hire_date', '2020-01-01')), "%Y-%m-%d").date()
-                except Exception:
-                    curr_hire = datetime.date(2020, 1, 1)
+                selected_edit_id = st.selectbox(
+                    "Select Personnel to Edit",
+                    options=edit_id_options,
+                    format_func=lambda x: edit_id_labels.get(x, "-- Select --")
+                )
 
-                if curr_hire < datetime.date(1990, 1, 1):
-                    min_hire_dt = curr_hire
-                else:
-                    min_hire_dt = datetime.date(1990, 1, 1)
+                if selected_edit_id is not None:
+                    target_data = all_personnel_df[all_personnel_df['id'] == selected_edit_id].iloc[0]
+                    edit_target = str(target_data['name'])
 
-                try:
-                    curr_tie = int(target_data.get('tie_breaker', 9999))
-                    if curr_tie < 0 or curr_tie > 9999:
-                        curr_tie = 9999
-                except Exception:
-                    curr_tie = 9999
-
-                curr_admin_day = str(target_data.get('admin_24h_day', 'None') or 'None')
-                if curr_admin_day not in ADMIN_DAY_OPTIONS:
-                    curr_admin_day = 'None'
-
-                with st.form("edit_personnel_form"):
-                    e_sen = st.number_input("Seniority Number (1-10 for Officers)", min_value=1, value=int(target_data['seniority']), help="Leave firefighters >10 alone. The system will auto-sort them.")
-                    eh_col1, eh_col2 = st.columns(2)
-                    e_hire = eh_col1.date_input(
-                        "Hire Date",
-                        value=curr_hire,
-                        min_value=min_hire_dt,
-                        max_value=get_station_today() + datetime.timedelta(days=730)
-                    )
-                    e_tie = eh_col2.number_input(
-                        "Tie Breaker (4-Digit, Lower Wins)",
-                        min_value=0,
-                        max_value=9999,
-                        value=curr_tie,
-                        step=1,
-                        help="4-digit number used to break seniority ties when Hire Dates are identical. Lower number wins."
-                    )
-                    curr_start_str = str(target_data.get('start_date', '') or '').strip()
-                    has_curr_start = bool(curr_start_str and len(curr_start_str) >= 10)
                     try:
-                        curr_start_dt = datetime.datetime.strptime(curr_start_str[:10], "%Y-%m-%d").date() if has_curr_start else get_station_today()
+                        curr_hire = datetime.datetime.strptime(str(target_data.get('hire_date', '2020-01-01')), "%Y-%m-%d").date()
                     except Exception:
-                        curr_start_dt = get_station_today()
-                    e_use_start_dt = st.checkbox(
-                        "🆕 Restrict Scheduling Until Start Date",
-                        value=has_curr_start,
-                        help="Uncheck to clear the scheduling start date restriction."
-                    )
-                    e_start_dt = st.date_input(
-                        "Scheduling Start Date (First Day on Shift)",
-                        value=curr_start_dt,
-                        min_value=min(datetime.date(2020, 1, 1), curr_start_dt),
-                        max_value=get_station_today() + datetime.timedelta(days=730)
-                    )
-                    e_shift = st.selectbox("Current Shift (Immediate Change)", ["A", "B", "C", "ADMIN"], index=["A", "B", "C", "ADMIN"].index(target_data['shift']))
-                    e_sched = st.selectbox("Schedule", ["Structural", "Admin"], index=["Structural", "Admin"].index(target_data['schedule']))
-                    e_admin_day = st.selectbox("Admin 24h Weekday (if Admin Schedule)", ADMIN_DAY_OPTIONS, index=ADMIN_DAY_OPTIONS.index(curr_admin_day))
+                        curr_hire = datetime.date(2020, 1, 1)
 
-                    st.markdown("<br>", unsafe_allow_html=True)
-                    e_core = st.checkbox("Counts Towards Minimum Manning (Core)", value=bool(target_data.get('core_manning', True)))
-                    e_staffs = st.checkbox("Eligible to Staff Apparatus / Trucks", value=bool(target_data.get('staffs_trucks', True)), help="Uncheck this for personnel (such as the Fire Chief) who never staff apparatus.")
-                    curr_blocked_edit = parse_blocked_seats(target_data.get('seat_restriction', 'None'))
-                    curr_rest_note = str(target_data.get('restriction_note', '') or '').strip()
-                    e_blocked_seats = render_seat_eligibility_checkboxes(f"ed_elig_{edit_target}", curr_blocked_edit)
-                    e_rest_note = st.text_input("Restriction / Eligibility Note (Optional)", value=curr_rest_note, placeholder="e.g., Remedial driver training", key=f"ed_rnote_{edit_target}")
+                    if curr_hire < datetime.date(1990, 1, 1):
+                        min_hire_dt = curr_hire
+                    else:
+                        min_hire_dt = datetime.date(1990, 1, 1)
 
-                    st.markdown("**Certifications**")
-                    c1, c2, c3, c4 = st.columns(4)
-                    e_off1 = c1.checkbox("Officer 1", value=bool(target_data.get('officer_1', False)))
-                    e_off2 = c1.checkbox("Officer 2", value=bool(target_data.get('officer_2', False)))
-                    e_off3 = c1.checkbox("Officer 3", value=bool(target_data.get('officer_3', False)))
-                    e_off4 = c1.checkbox("Officer 4", value=bool(target_data.get('officer_4', False)))
+                    try:
+                        curr_tie = int(target_data.get('tie_breaker', 9999))
+                        if curr_tie < 0 or curr_tie > 9999:
+                            curr_tie = 9999
+                    except Exception:
+                        curr_tie = 9999
 
-                    e_insp = c2.checkbox("Inspector 1", value=bool(target_data.get('inspector', False)))
-                    e_insp2 = c2.checkbox("Inspector 2", value=bool(target_data.get('inspector_2', False)))
-                    e_insp3 = c2.checkbox("Inspector 3", value=bool(target_data.get('inspector_3', False)))
+                    curr_admin_day = str(target_data.get('admin_24h_day', 'None') or 'None')
+                    if curr_admin_day not in ADMIN_DAY_OPTIONS:
+                        curr_admin_day = 'None'
 
-                    e_inst = c3.checkbox("Instructor 1", value=bool(target_data.get('instructor', False)))
-                    e_inst2 = c3.checkbox("Instructor 2", value=bool(target_data.get('instructor_2', False)))
-                    e_inst3 = c3.checkbox("Instructor 3", value=bool(target_data.get('instructor_3', False)))
-
-                    e_emr = c4.checkbox("EMR", value=bool(target_data.get('emr', False)))
-                    e_emt = c4.checkbox("EMT", value=bool(target_data.get('emt', False)))
-                    e_med = c4.checkbox("Paramedic", value=bool(target_data.get('paramedic', False)))
-
-                    st.markdown("<br>", unsafe_allow_html=True)
-                    btn_col1, btn_col2 = st.columns(2)
-                    if btn_col1.form_submit_button("Save Changes", type="primary"):
-                        conn = get_db_connection()
+                    with st.form("edit_personnel_form"):
+                        e_sen = st.number_input("Seniority Number (1-10 for Officers)", min_value=1, value=int(target_data['seniority']), help="Leave firefighters >10 alone. The system will auto-sort them.")
+                        eh_col1, eh_col2 = st.columns(2)
+                        e_hire = eh_col1.date_input(
+                            "Hire Date",
+                            value=curr_hire,
+                            min_value=min_hire_dt,
+                            max_value=get_station_today() + datetime.timedelta(days=730)
+                        )
+                        e_tie = eh_col2.number_input(
+                            "Tie Breaker (4-Digit, Lower Wins)",
+                            min_value=0,
+                            max_value=9999,
+                            value=curr_tie,
+                            step=1,
+                            help="4-digit number used to break seniority ties when Hire Dates are identical. Lower number wins."
+                        )
+                        curr_start_str = str(target_data.get('start_date', '') or '').strip()
+                        has_curr_start = bool(curr_start_str and len(curr_start_str) >= 10)
                         try:
-                            c = conn.cursor()
-                            final_e_start_str = e_start_dt.strftime("%Y-%m-%d") if e_use_start_dt else ""
-                            c.execute(
-                                """UPDATE Personnel SET
-                                    Seniority=%s, Shift=%s, Schedule=%s, Core_Manning=%s,
-                                    Hire_Date=%s, Tie_Breaker=%s,
-                                    Officer_1=%s, Officer_2=%s, Officer_3=%s, Officer_4=%s,
-                                    Inspector=%s, Inspector_2=%s, Inspector_3=%s,
-                                    Instructor=%s, Instructor_2=%s, Instructor_3=%s,
-                                    EMR=%s, EMT=%s, Paramedic=%s,
-                                    Admin_24h_Day=%s, Staffs_Trucks=%s,
-                                    Seat_Restriction=%s, Restriction_Note=%s, Start_Date=%s
-                                WHERE Name=%s""",
-                                (
-                                    e_sen, e_shift, e_sched, e_core,
-                                    e_hire.strftime("%Y-%m-%d"), int(e_tie),
-                                    e_off1, e_off2, e_off3, e_off4,
-                                    e_insp, e_insp2, e_insp3,
-                                    e_inst, e_inst2, e_inst3,
-                                    e_emr, e_emt, e_med,
-                                    e_admin_day, e_staffs,
-                                    encode_blocked_seats(e_blocked_seats), e_rest_note.strip() if e_blocked_seats else "",
-                                    final_e_start_str,
-                                    edit_target
+                            curr_start_dt = datetime.datetime.strptime(curr_start_str[:10], "%Y-%m-%d").date() if has_curr_start else get_station_today()
+                        except Exception:
+                            curr_start_dt = get_station_today()
+                        e_use_start_dt = st.checkbox(
+                            "🆕 Restrict Scheduling Until Start Date",
+                            value=has_curr_start,
+                            help="Uncheck to clear the scheduling start date restriction."
+                        )
+                        e_start_dt = st.date_input(
+                            "Scheduling Start Date (First Day on Shift)",
+                            value=curr_start_dt,
+                            min_value=min(datetime.date(2020, 1, 1), curr_start_dt),
+                            max_value=get_station_today() + datetime.timedelta(days=730)
+                        )
+                        e_shift = st.selectbox("Current Shift (Immediate Change)", ["A", "B", "C", "ADMIN"], index=["A", "B", "C", "ADMIN"].index(target_data['shift']))
+                        e_sched = st.selectbox("Schedule", ["Structural", "Admin"], index=["Structural", "Admin"].index(target_data['schedule']))
+                        e_admin_day = st.selectbox("Admin 24h Weekday (if Admin Schedule)", ADMIN_DAY_OPTIONS, index=ADMIN_DAY_OPTIONS.index(curr_admin_day))
+
+                        st.markdown("<br>", unsafe_allow_html=True)
+                        e_core = st.checkbox("Counts Towards Minimum Manning (Core)", value=bool(target_data.get('core_manning', True)))
+                        e_staffs = st.checkbox("Eligible to Staff Apparatus / Trucks", value=bool(target_data.get('staffs_trucks', True)), help="Uncheck this for personnel (such as the Fire Chief) who never staff apparatus.")
+                        curr_blocked_edit = parse_blocked_seats(target_data.get('seat_restriction', 'None'))
+                        curr_rest_note = str(target_data.get('restriction_note', '') or '').strip()
+                        e_blocked_seats = render_seat_eligibility_checkboxes(f"ed_elig_{selected_edit_id}", curr_blocked_edit)
+                        e_rest_note = st.text_input("Restriction / Eligibility Note (Optional)", value=curr_rest_note, placeholder="e.g., Remedial driver training", key=f"ed_rnote_{selected_edit_id}")
+
+                        st.markdown("**Certifications**")
+                        c1, c2, c3, c4 = st.columns(4)
+                        e_off1 = c1.checkbox("Officer 1", value=bool(target_data.get('officer_1', False)))
+                        e_off2 = c1.checkbox("Officer 2", value=bool(target_data.get('officer_2', False)))
+                        e_off3 = c1.checkbox("Officer 3", value=bool(target_data.get('officer_3', False)))
+                        e_off4 = c1.checkbox("Officer 4", value=bool(target_data.get('officer_4', False)))
+
+                        e_insp = c2.checkbox("Inspector 1", value=bool(target_data.get('inspector', False)))
+                        e_insp2 = c2.checkbox("Inspector 2", value=bool(target_data.get('inspector_2', False)))
+                        e_insp3 = c2.checkbox("Inspector 3", value=bool(target_data.get('inspector_3', False)))
+
+                        e_inst = c3.checkbox("Instructor 1", value=bool(target_data.get('instructor', False)))
+                        e_inst2 = c3.checkbox("Instructor 2", value=bool(target_data.get('instructor_2', False)))
+                        e_inst3 = c3.checkbox("Instructor 3", value=bool(target_data.get('instructor_3', False)))
+
+                        e_emr = c4.checkbox("EMR", value=bool(target_data.get('emr', False)))
+                        e_emt = c4.checkbox("EMT", value=bool(target_data.get('emt', False)))
+                        e_med = c4.checkbox("Paramedic", value=bool(target_data.get('paramedic', False)))
+
+                        st.markdown("<br>", unsafe_allow_html=True)
+                        btn_col1, btn_col2 = st.columns(2)
+                        if btn_col1.form_submit_button("Save Changes", type="primary"):
+                            conn = get_db_connection()
+                            try:
+                                c = conn.cursor()
+                                final_e_start_str = e_start_dt.strftime("%Y-%m-%d") if e_use_start_dt else ""
+                                c.execute(
+                                    """UPDATE Personnel SET
+                                        Seniority=%s, Shift=%s, Schedule=%s, Core_Manning=%s,
+                                        Hire_Date=%s, Tie_Breaker=%s,
+                                        Officer_1=%s, Officer_2=%s, Officer_3=%s, Officer_4=%s,
+                                        Inspector=%s, Inspector_2=%s, Inspector_3=%s,
+                                        Instructor=%s, Instructor_2=%s, Instructor_3=%s,
+                                        EMR=%s, EMT=%s, Paramedic=%s,
+                                        Admin_24h_Day=%s, Staffs_Trucks=%s,
+                                        Seat_Restriction=%s, Restriction_Note=%s, Start_Date=%s
+                                    WHERE id=%s""",
+                                    (
+                                        e_sen, e_shift, e_sched, e_core,
+                                        e_hire.strftime("%Y-%m-%d"), int(e_tie),
+                                        e_off1, e_off2, e_off3, e_off4,
+                                        e_insp, e_insp2, e_insp3,
+                                        e_inst, e_inst2, e_inst3,
+                                        e_emr, e_emt, e_med,
+                                        e_admin_day, e_staffs,
+                                        encode_blocked_seats(e_blocked_seats), e_rest_note.strip() if e_blocked_seats else "",
+                                        final_e_start_str,
+                                        int(selected_edit_id)
+                                    )
                                 )
-                            )
-                            log_audit_event(c, "Personnel Updated", station_today_str, f"Updated {edit_target} (Sen: {e_sen}, Shift: {e_shift}, Sched: {e_sched}, Hire: {e_hire.strftime('%Y-%m-%d')}, Tie: {int(e_tie)})")
-                            conn.commit()
-                        finally:
-                            conn.close()
-                        recalculate_ff_seniority()
-                        st.success(f"Updated {edit_target}!")
-                        time.sleep(1)
-                        st.rerun()
+                                log_audit_event(c, "Personnel Updated", station_today_str, f"Updated {edit_target} [ID #{selected_edit_id}] (Sen: {e_sen}, Shift: {e_shift}, Sched: {e_sched}, Hire: {e_hire.strftime('%Y-%m-%d')}, Tie: {int(e_tie)})")
+                                conn.commit()
+                            finally:
+                                conn.close()
+                            recalculate_ff_seniority()
+                            st.success(f"Updated {edit_target}!")
+                            time.sleep(0.4)
+                            trigger_full_rerun()
 
-                    if btn_col2.form_submit_button("❌ Delete Personnel"):
-                        conn = get_db_connection()
-                        try:
-                            c = conn.cursor()
-                            c.execute("DELETE FROM Personnel WHERE Name = %s", (edit_target,))
-                            c.execute("DELETE FROM Overtime_Buckets WHERE Name = %s", (edit_target,))
-                            c.execute("DELETE FROM Shift_Transfers WHERE Name = %s", (edit_target,))
-                            log_audit_event(c, "Personnel Deleted", station_today_str, f"Deleted {edit_target} from Personnel, Overtime_Buckets, and Shift_Transfers")
-                            conn.commit()
-                        finally:
-                            conn.close()
-                        recalculate_ff_seniority()
-                        st.success(f"Deleted {edit_target} from roster. Firefighters shifted up.")
-                        time.sleep(1.5)
-                        st.rerun()
+                        if btn_col2.form_submit_button("❌ Delete Personnel"):
+                            conn = get_db_connection()
+                            try:
+                                c = conn.cursor()
+                                c.execute("DELETE FROM Personnel WHERE id = %s", (int(selected_edit_id),))
+                                remaining_same_name = len(all_personnel_df[(all_personnel_df['name'] == edit_target) & (all_personnel_df['id'] != selected_edit_id)])
+                                if remaining_same_name == 0:
+                                    c.execute("DELETE FROM Overtime_Buckets WHERE Name = %s", (edit_target,))
+                                    c.execute("DELETE FROM Shift_Transfers WHERE Name = %s", (edit_target,))
+                                log_audit_event(c, "Personnel Deleted", station_today_str, f"Deleted {edit_target} [ID #{selected_edit_id}] from Personnel")
+                                conn.commit()
+                            finally:
+                                conn.close()
+                            recalculate_ff_seniority()
+                            st.success(f"Deleted {edit_target} from roster. Firefighters shifted up.")
+                            time.sleep(0.4)
+                            trigger_full_rerun()
+
+            _render_edit_personnel_panel()
 
         st.divider()
         st.markdown("#### 🔄 Scheduled Permanent Shift Reassignments (Future Effective Dates)")
@@ -5932,7 +6544,7 @@ elif selected_page == "✍️ Data Entry" and is_admin:
                         finally:
                             conn.close()
                         st.success(f"✅ Scheduled {tr_person} to move from {old_sh}-Shift to {tr_new_shift}-Shift effective {eff_str}!")
-                        time.sleep(1)
+                        time.sleep(0.4)
                         st.rerun()
 
         with tr_col2:
@@ -5985,11 +6597,8 @@ elif selected_page == "✍️ Data Entry" and is_admin:
         st.markdown("#### ⏱️ Overtime Canvass List (`Overtime_Buckets`)")
         st.caption("Controls the Overtime Roster tab. Update Shift or Contact status ('Yes' / 'No') when personnel transfer shifts or join the OT list.")
 
-        conn = get_db_connection()
-        try:
-            raw_ot_buckets = pd.read_sql("SELECT * FROM Overtime_Buckets", conn)
-        finally:
-            conn.close()
+        _raw_ot_b, _ = load_ot_buckets_and_archives_cached()
+        raw_ot_buckets = _raw_ot_b.copy()
         raw_ot_buckets.columns = [c.lower() for c in raw_ot_buckets.columns]
 
         edit_ot_df = raw_ot_buckets[['seniority', 'name', 'shift', 'current_hours', 'contact']].sort_values(by='seniority').reset_index(drop=True)
@@ -6048,7 +6657,7 @@ elif selected_page == "✍️ Data Entry" and is_admin:
                 log_audit_event(c, "OT Canvass List Edited", station_today_str, f"Saved manual updates to Overtime Canvass List ({len(ot_records)} personnel)")
                 conn.commit()
                 st.success("✅ Overtime Canvass List updated!")
-                time.sleep(1)
+                time.sleep(0.4)
                 st.rerun()
             except Exception as e:
                 conn.rollback()
@@ -6057,35 +6666,118 @@ elif selected_page == "✍️ Data Entry" and is_admin:
                 conn.close()
 
     # ----------------------------------------
-    # TAB 6: APPARATUS STATUS
+    # TAB 6: APPARATUS STATUS (DATE-AWARE OOS TRACKING)
     # ----------------------------------------
     with de_tabs[5]:
-        st.markdown("#### 🚒 Apparatus Status Management")
+        st.markdown("#### 🚒 Date-Aware Apparatus Status Management")
+        st.caption(
+            f"Apparatus Out-of-Service (OOS) status is **date-bounded** so placing a rig OOS today never alters completed historical rosters/seat stats, "
+            f"and scheduled maintenance windows apply only to their active dates. *(Viewing target date: **{target_date_str}**)*"
+        )
 
-        app_c1, app_c2 = st.columns(2)
+        status_opts = ["In Service", "OOS - Regular Maintenance", "OOS - Repairs", "OOS - Other"]
+        app_c1, app_c2 = st.columns([1.15, 1])
+
         with app_c1:
-            st.markdown("##### Standard Fleet")
+            st.markdown(f"##### 🚦 Quick Fleet Status (Effective `{target_date_str}` Onward)")
             for rig in default_rig_names:
                 curr_stat = app_status_dict.get(rig, "In Service")
-                status_opts = ["In Service", "OOS - Regular Maintenance", "OOS - Repairs", "OOS - Other"]
                 curr_idx = status_opts.index(curr_stat) if curr_stat in status_opts else 0
-                new_stat = st.selectbox(rig, status_opts, index=curr_idx, key=f"app_{rig}")
+                new_stat = st.selectbox(rig, status_opts, index=curr_idx, key=f"app_{rig}_{target_date_str}")
                 if new_stat != curr_stat:
                     conn = get_db_connection()
                     try:
                         c = conn.cursor()
-                        c.execute("UPDATE Apparatus SET Status = %s WHERE Rig_Name = %s", (new_stat, rig))
-                        log_audit_event(c, "Apparatus Status Changed", target_date_str, f"{rig} changed from '{curr_stat}' to '{new_stat}'")
+                        now_ts = get_station_timestamp_str()
+                        if new_stat == "In Service":
+                            # Close any open/overlapping OOS log window as ending the day before target_date_str
+                            prev_day_str = (target_date - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+                            c.execute(
+                                "DELETE FROM Apparatus_OOS_Log WHERE Rig_Name = %s AND Start_Date >= %s AND (End_Date IS NULL OR End_Date = '' OR End_Date >= %s)",
+                                (rig, target_date_str, target_date_str)
+                            )
+                            c.execute(
+                                "UPDATE Apparatus_OOS_Log SET End_Date = %s WHERE Rig_Name = %s AND Start_Date < %s AND (End_Date IS NULL OR End_Date = '' OR End_Date >= %s)",
+                                (prev_day_str, rig, target_date_str, target_date_str)
+                            )
+                            if target_date_str <= station_today_str:
+                                c.execute("UPDATE Apparatus SET Status = 'In Service', OOS_Start_Date = '', OOS_End_Date = '' WHERE Rig_Name = %s", (rig,))
+                            else:
+                                c.execute(
+                                    "UPDATE Apparatus SET OOS_End_Date = %s WHERE Rig_Name = %s AND Status != 'In Service' AND (OOS_End_Date IS NULL OR OOS_End_Date = '' OR OOS_End_Date >= %s)",
+                                    (prev_day_str, rig, target_date_str)
+                                )
+                        else:
+                            # Close any prior open OOS window and open a date-bounded OOS window starting target_date_str
+                            prev_day_str = (target_date - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+                            c.execute(
+                                "UPDATE Apparatus_OOS_Log SET End_Date = %s WHERE Rig_Name = %s AND Start_Date < %s AND (End_Date IS NULL OR End_Date = '')",
+                                (prev_day_str, rig, target_date_str)
+                            )
+                            c.execute(
+                                "DELETE FROM Apparatus_OOS_Log WHERE Rig_Name = %s AND Start_Date = %s AND (End_Date IS NULL OR End_Date = '')",
+                                (rig, target_date_str)
+                            )
+                            c.execute(
+                                "INSERT INTO Apparatus_OOS_Log (Rig_Name, Status, Start_Date, End_Date, Notes, Created_By, Created_At) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                                (rig, new_stat, target_date_str, "", "Updated via Quick Fleet Status", current_admin_name, now_ts)
+                            )
+                            if target_date_str <= station_today_str:
+                                c.execute(
+                                    "UPDATE Apparatus SET Status = %s, OOS_Start_Date = %s, OOS_End_Date = '' WHERE Rig_Name = %s",
+                                    (new_stat, target_date_str, rig)
+                                )
+                        mark_past_dates_for_resync(c, [target_date_str])
+                        log_audit_event(c, "Apparatus Status Changed", target_date_str, f"{rig} changed from '{curr_stat}' to '{new_stat}' (effective {target_date_str})")
                         conn.commit()
                     finally:
                         conn.close()
                     st.rerun()
 
         with app_c2:
-            st.markdown("##### Temporary / Event Rigs")
+            st.markdown("##### 📅 Schedule Bounded OOS Window")
+            with st.form("sched_app_oos_window_form", clear_on_submit=True):
+                oos_rig_sel = st.selectbox("Apparatus", all_known_rigs, key="oos_win_rig")
+                oos_stat_sel = st.selectbox("OOS Reason", status_opts[1:], key="oos_win_stat")
+                ow_c1, ow_c2 = st.columns(2)
+                oos_s_dt = ow_c1.date_input("Start Date", value=target_date, key="oos_win_s")
+                oos_has_end = st.checkbox("Set Return-to-Service End Date", value=True, key="oos_win_has_e")
+                oos_e_dt = ow_c2.date_input("End Date (Inclusive)", value=target_date, key="oos_win_e")
+                oos_notes = st.text_input("Maintenance / Repair Note (Optional)", placeholder="e.g., Annual pump test / valve repair")
+                if st.form_submit_button("Save OOS Window", type="primary", use_container_width=True):
+                    s_str = oos_s_dt.strftime("%Y-%m-%d")
+                    e_str = oos_e_dt.strftime("%Y-%m-%d") if oos_has_end else ""
+                    if e_str and e_str < s_str:
+                        st.error("End Date cannot be earlier than Start Date.")
+                    else:
+                        conn = get_db_connection()
+                        try:
+                            c = conn.cursor()
+                            now_ts = get_station_timestamp_str()
+                            c.execute(
+                                "INSERT INTO Apparatus_OOS_Log (Rig_Name, Status, Start_Date, End_Date, Notes, Created_By, Created_At) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                                (oos_rig_sel, oos_stat_sel, s_str, e_str, oos_notes.strip(), current_admin_name, now_ts)
+                            )
+                            if s_str <= station_today_str and (not e_str or e_str >= station_today_str):
+                                c.execute(
+                                    "UPDATE Apparatus SET Status = %s, OOS_Start_Date = %s, OOS_End_Date = %s WHERE Rig_Name = %s",
+                                    (oos_stat_sel, s_str, e_str, oos_rig_sel)
+                                )
+                            span_lbl = f"{s_str} to {e_str}" if e_str else f"{s_str} (Open-Ended)"
+                            mark_past_dates_for_resync(c, [s_str])
+                            log_audit_event(c, "Apparatus OOS Window Logged", s_str, f"{oos_rig_sel}: {oos_stat_sel} ({span_lbl}) {oos_notes.strip()}")
+                            conn.commit()
+                        finally:
+                            conn.close()
+                        st.success(f"Saved OOS window for {oos_rig_sel} ({span_lbl})!")
+                        time.sleep(0.4)
+                        st.rerun()
+
+            st.divider()
+            st.markdown("##### ➕ Temporary / Event Rigs")
             with st.form("add_temp_rig"):
                 t_rig = st.text_input("Temporary Rig Name (e.g., Air Show Engine)")
-                if st.form_submit_button("Add Rig", type="primary"):
+                if st.form_submit_button("Add Rig", type="primary", use_container_width=True):
                     if t_rig.strip():
                         conn = get_db_connection()
                         try:
@@ -6107,7 +6799,38 @@ elif selected_page == "✍️ Data Entry" and is_admin:
                         try:
                             c = conn.cursor()
                             c.execute("DELETE FROM Apparatus WHERE Rig_Name = %s", (tr,))
+                            c.execute("DELETE FROM Apparatus_OOS_Log WHERE Rig_Name = %s", (tr,))
                             log_audit_event(c, "Apparatus Removed", target_date_str, f"Removed temporary rig: {tr}")
+                            conn.commit()
+                        finally:
+                            conn.close()
+                        st.rerun()
+
+        st.divider()
+        st.markdown("##### 📜 Active & Historical Apparatus OOS Windows")
+        if app_oos_log_df.empty:
+            st.info("No Apparatus OOS windows recorded.")
+        else:
+            for _, oos_r in app_oos_log_df.head(25).iterrows():
+                with st.container(border=True):
+                    oc1, oc2 = st.columns([5, 1])
+                    e_lbl = oos_r['end_date'] if str(oos_r.get('end_date', '') or '').strip() else "Open / Until Returned"
+                    n_lbl = f" — *{oos_r['notes']}*" if str(oos_r.get('notes', '') or '').strip() else ""
+                    oc1.markdown(f"🔧 **{oos_r['rig_name']}** | `{oos_r['status']}` | **{oos_r['start_date']}** ➔ **{e_lbl}**{n_lbl}")
+                    if oc2.button("🗑️ Delete", key=f"del_oos_log_{oos_r['id']}", use_container_width=True):
+                        conn = get_db_connection()
+                        try:
+                            c = conn.cursor()
+                            c.execute("DELETE FROM Apparatus_OOS_Log WHERE id = %s", (int(oos_r['id']),))
+                            # If no remaining active OOS log covers today for this rig, reset Apparatus table row to In Service
+                            c.execute(
+                                "SELECT COUNT(*) FROM Apparatus_OOS_Log WHERE Rig_Name = %s AND Start_Date <= %s AND (End_Date IS NULL OR End_Date = '' OR End_Date >= %s)",
+                                (oos_r['rig_name'], station_today_str, station_today_str)
+                            )
+                            if c.fetchone()[0] == 0:
+                                c.execute("UPDATE Apparatus SET Status = 'In Service', OOS_Start_Date = '', OOS_End_Date = '' WHERE Rig_Name = %s", (oos_r['rig_name'],))
+                            mark_past_dates_for_resync(c, [str(oos_r['start_date'])])
+                            log_audit_event(c, "Apparatus OOS Window Deleted", str(oos_r['start_date']), f"Deleted OOS window for {oos_r['rig_name']} ({oos_r['start_date']} -> {e_lbl})")
                             conn.commit()
                         finally:
                             conn.close()
@@ -6160,7 +6883,7 @@ elif selected_page == "✍️ Data Entry" and is_admin:
                         finally:
                             conn.close()
                         st.success(f"Added recurring reminder: {r_title.strip()}!")
-                        time.sleep(0.8)
+                        time.sleep(0.4)
                         st.rerun()
 
         with rem_col2:
@@ -6230,7 +6953,7 @@ elif selected_page == "✍️ Data Entry" and is_admin:
                 conn = get_db_connection()
                 try:
                     table_queries = {
-                        "Personnel": "SELECT name, seniority, core_manning, staffs_trucks, seat_restriction, restriction_note, start_date, schedule, shift, emr, emt, paramedic, officer_1, officer_2, officer_3, officer_4, inspector, inspector_2, inspector_3, instructor, instructor_2, instructor_3, hire_date, tie_breaker, admin_24h_day FROM Personnel",
+                        "Personnel": "SELECT id, name, seniority, core_manning, staffs_trucks, seat_restriction, restriction_note, start_date, schedule, shift, emr, emt, paramedic, officer_1, officer_2, officer_3, officer_4, inspector, inspector_2, inspector_3, instructor, instructor_2, instructor_3, hire_date, tie_breaker, admin_24h_day FROM Personnel",
                         "Overtime_Buckets": "SELECT name, seniority, shift, current_hours, contact FROM Overtime_Buckets",
                         "Leave_Ledger": "SELECT id, target_date, name, leave_type, start_time, end_time, total_hours FROM Leave_Ledger",
                         "Overtime_Log": "SELECT id, target_date, name, ot_type, start_time, end_time, total_hours FROM Overtime_Log",
@@ -6240,7 +6963,8 @@ elif selected_page == "✍️ Data Entry" and is_admin:
                         "ARO_Watch": "SELECT id, target_date, watch_period, name FROM ARO_Watch",
                         "Manual_Overrides": "SELECT id, target_date, name, seat, period FROM Manual_Overrides",
                         "Station_Events": "SELECT id, target_date, event_type, description, start_time, end_time, instructor FROM Station_Events",
-                        "Apparatus": "SELECT Rig_Name, Status FROM Apparatus",
+                        "Apparatus": "SELECT Rig_Name, Status, OOS_Start_Date, OOS_End_Date FROM Apparatus",
+                        "Apparatus_OOS_Log": "SELECT id, Rig_Name, Status, Start_Date, End_Date, Notes, Created_By, Created_At FROM Apparatus_OOS_Log",
                         "Admin_Users": "SELECT Admin_Name, Pin_Code, Role, Active, Created_At FROM Admin_Users",
                         "Audit_Log": "SELECT id, Timestamp_ET, Admin_Name, Action_Type, Target_Date, Details FROM Audit_Log",
                         "Daily_Notes": "SELECT Target_Date, Notes_Text, Updated_By, Updated_At FROM Daily_Notes",
@@ -6295,7 +7019,7 @@ elif selected_page == "✍️ Data Entry" and is_admin:
                                 conn = get_db_connection()
                                 c = conn.cursor()
 
-                                all_possible_sheets = core_sheets + ["Station_Events", "Apparatus", "Admin_Users", "Audit_Log", "Daily_Notes", "Extra_Station_Details", "Recurring_Reminders", "Shift_Transfers"]
+                                all_possible_sheets = core_sheets + ["Station_Events", "Apparatus", "Apparatus_OOS_Log", "Admin_Users", "Audit_Log", "Daily_Notes", "Extra_Station_Details", "Recurring_Reminders", "Shift_Transfers"]
 
                                 for t in reversed(all_possible_sheets):
                                     if t in excel_file.sheet_names:
@@ -6315,14 +7039,33 @@ elif selected_page == "✍️ Data Entry" and is_admin:
                                             records = [tuple(row) for row in df.to_numpy()]
                                             c.executemany(query, records)
 
-                                        if "id" in [col.lower() for col in df.columns]:
-                                            c.execute(f"SELECT setval(pg_get_serial_sequence('{t}', 'id'), coalesce(max(id), 1), max(id) IS NOT null) FROM {t};")
+                                        if "id" in [col.lower() for col in df.columns] or t == "Personnel":
+                                            c.execute(f"SELECT setval(pg_get_serial_sequence('{t.lower()}', 'id'), coalesce(max(id), 1), max(id) IS NOT null) FROM {t};")
+
+                                # If restoring a pre-v20 backup that lacks Apparatus_OOS_Log, clear stale OOS windows and sync from restored Apparatus sheet
+                                if "Apparatus_OOS_Log" not in excel_file.sheet_names:
+                                    c.execute("DELETE FROM Apparatus_OOS_Log;")
+                                    c.execute("SELECT Rig_Name, Status, OOS_Start_Date, OOS_End_Date FROM Apparatus WHERE Status != 'In Service'")
+                                    now_res_ts = get_station_timestamp_str()
+                                    for r_nm, r_st, r_sd, r_ed in c.fetchall():
+                                        eff_sd = str(r_sd or "").strip() or station_today_str
+                                        eff_ed = str(r_ed or "").strip()
+                                        c.execute(
+                                            "INSERT INTO Apparatus_OOS_Log (Rig_Name, Status, Start_Date, End_Date, Notes, Created_By, Created_At) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                                            (r_nm, r_st, eff_sd, eff_ed, "Synced from restored backup", current_admin_name, now_res_ts)
+                                        )
+
+                                # Ensure any plaintext PINs in a restored legacy Admin_Users sheet are hashed immediately
+                                c.execute("SELECT Admin_Name, Pin_Code FROM Admin_Users")
+                                for adm_n, raw_p in c.fetchall():
+                                    if raw_p and not is_hashed_pin(raw_p):
+                                        c.execute("UPDATE Admin_Users SET Pin_Code = %s WHERE Admin_Name = %s", (hash_pin(raw_p), adm_n))
 
                                 log_audit_event(c, "Database Restored", station_today_str, f"Restored database from backup file: {uploaded_backup.name}")
                                 conn.commit()
                                 conn.close()
                                 st.success("✅ Database successfully restored to snapshot state!")
-                                time.sleep(2)
+                                time.sleep(0.4)
                                 st.rerun()
                         except Exception as e:
                             if 'conn' in locals() and conn:
@@ -6344,18 +7087,15 @@ elif selected_page == "🛡️ Audit & Admin PINs" and is_admin:
     # TAB 1: ACTIVITY AUDIT LOG
     # ----------------------------------------
     with audit_tabs[0]:
-        conn = get_db_connection()
-        try:
-            audit_df = pd.read_sql("SELECT id, Timestamp_ET, Admin_Name, Action_Type, Target_Date, Details FROM Audit_Log ORDER BY id DESC", conn)
-        finally:
-            conn.close()
+        @_ui_fragment
+        def _render_audit_log_panel():
+            audit_df = load_audit_log_cached().copy()
+            if audit_df.empty:
+                st.info("No admin changes have been logged yet. As soon as any admin locks a seat, enters leave/OT/trades, or updates settings, the activity will appear here.")
+                return
 
-        if audit_df.empty:
-            st.info("No admin changes have been logged yet. As soon as any admin locks a seat, enters leave/OT/trades, or updates settings, the activity will appear here.")
-        else:
             audit_df.columns = [c.lower() for c in audit_df.columns]
 
-            # Top Summary Metrics
             today_prefix = station_today_str
             actions_today_df = audit_df[audit_df['timestamp_et'].astype(str).str.startswith(today_prefix)]
             unique_admins_all = sorted(audit_df['admin_name'].dropna().unique().tolist())
@@ -6371,7 +7111,6 @@ elif selected_page == "🛡️ Audit & Admin PINs" and is_admin:
 
             st.divider()
 
-            # Filter Controls
             f_c1, f_c2, f_c3, f_c4 = st.columns([1.5, 1.5, 2, 1])
             with f_c1:
                 sel_admin = st.selectbox("Filter by Admin / Officer", ["All Admins"] + unique_admins_all)
@@ -6420,7 +7159,6 @@ elif selected_page == "🛡️ Audit & Admin PINs" and is_admin:
                 height=min(650, max(220, (len(filtered_audit_disp) * 35) + 45))
             )
 
-            # Export filtered or complete Audit Log to Excel
             exp_col1, exp_col2 = st.columns([8, 2])
             with exp_col2:
                 audit_excel_buf = io.BytesIO()
@@ -6435,6 +7173,8 @@ elif selected_page == "🛡️ Audit & Admin PINs" and is_admin:
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     use_container_width=True
                 )
+
+        _render_audit_log_panel()
 
     # ----------------------------------------
     # TAB 2: MANAGE ADMIN PINS & PASSWORDS
@@ -6456,35 +7196,38 @@ elif selected_page == "🛡️ Audit & Admin PINs" and is_admin:
                         st.error("PINs do not match.")
                     else:
                         other_pins = admin_users_df[admin_users_df['admin_name'] != current_admin_name]['pin_code'].astype(str).str.strip().tolist()
-                        if p1 in other_pins or (p1 == str(ADMIN_PIN).strip() and current_admin_name != "Lambert (Master)"):
+                        secret_pins = ([ADMIN_PIN] if (ADMIN_PIN and current_admin_name != "Lambert (Master)") else [])
+                        if isinstance(st.secrets.get("ADMIN_PINS"), dict):
+                            secret_pins.extend([str(v) for k, v in st.secrets["ADMIN_PINS"].items() if str(k) != current_admin_name])
+                        if pin_already_in_use(p1, other_pins + secret_pins):
                             st.error("That PIN is already in use by another admin. Please choose a unique PIN.")
                         else:
                             conn = get_db_connection()
                             try:
                                 c = conn.cursor()
-                                c.execute("UPDATE Admin_Users SET Pin_Code = %s WHERE Admin_Name = %s", (p1, current_admin_name))
-                                log_audit_event(c, "Admin PIN Updated", station_today_str, f"{current_admin_name} updated their own PIN/password")
+                                c.execute("UPDATE Admin_Users SET Pin_Code = %s WHERE Admin_Name = %s", (hash_pin(p1), current_admin_name))
+                                log_audit_event(c, "Admin PIN Updated", station_today_str, f"{current_admin_name} updated their own PIN/password (PBKDF2 hashed)")
                                 conn.commit()
                             finally:
                                 conn.close()
-                            st.success("✅ Your PIN has been updated! Use your new PIN in the sidebar.")
-                            time.sleep(1.5)
+                            st.success("✅ Your PIN has been securely hashed and updated!")
+                            time.sleep(0.4)
                             st.rerun()
         else:
             st.markdown("#### 🔑 Configured Admin Accounts (`Admin_Users`)")
-            st.caption("Issue individual PINs or passwords to Chief Officers, Captains, Lieutenants, and Acting Officers across all 3 shifts so every edit is attributed to the person who made it.")
+            st.caption("Issue individual PINs or passwords to Chief Officers, Captains, Lieutenants, and Acting Officers across all 3 shifts. All PINs are stored as salted PBKDF2-SHA256 hashes (never plaintext).")
 
-            show_pins = st.checkbox("👁️ Show PINs / Passwords in Table", value=False)
             disp_admins = admin_users_df[['admin_name', 'role', 'active', 'pin_code', 'created_at']].copy() if not admin_users_df.empty else pd.DataFrame(columns=['admin_name', 'role', 'active', 'pin_code', 'created_at'])
             if not disp_admins.empty:
-                if not show_pins:
-                    disp_admins['pin_code'] = disp_admins['pin_code'].astype(str).apply(lambda x: "•" * max(4, len(x)))
+                disp_admins['pin_code'] = disp_admins['pin_code'].astype(str).apply(
+                    lambda x: "🔒 PBKDF2-SHA256 Hashed" if is_hashed_pin(x) else "⚠️ Legacy (Auto-hashes on next load)"
+                )
                 disp_admins.rename(
                     columns={
                         "admin_name": "Admin / Officer Name",
                         "role": "Access Role",
                         "active": "Active",
-                        "pin_code": "PIN / Password",
+                        "pin_code": "Credential Security",
                         "created_at": "Created / Updated (ET)"
                     },
                     inplace=True
@@ -6499,7 +7242,7 @@ elif selected_page == "🛡️ Audit & Admin PINs" and is_admin:
                 with st.form("add_admin_user_form", clear_on_submit=True):
                     pick_person = st.selectbox("Select from Personnel Roster (Optional)", ["-- Custom Name / Title --"] + all_names)
                     custom_admin_name = st.text_input("OR Enter Display Name / Rank (e.g., Capt. Slonaker, Lt. Roach)", placeholder="Leave blank if selecting from dropdown above")
-                    new_pin_code = st.text_input("Assign Individual PIN or Password", placeholder="e.g., 4-8 digit PIN or password")
+                    new_pin_code = st.text_input("Assign Individual PIN or Password", type="password", placeholder="4+ digit PIN or password")
                     new_role = st.selectbox(
                         "Permission Level",
                         ["Shift Officer", "Full Admin"],
@@ -6511,6 +7254,10 @@ elif selected_page == "🛡️ Audit & Admin PINs" and is_admin:
                         clean_new_pin = new_pin_code.strip()
                         existing_names_lower = [str(n).lower() for n in admin_users_df['admin_name'].tolist()] if not admin_users_df.empty else []
                         existing_pins = [str(p).strip() for p in admin_users_df['pin_code'].tolist()] if not admin_users_df.empty else []
+                        if ADMIN_PIN:
+                            existing_pins.append(ADMIN_PIN)
+                        if isinstance(st.secrets.get("ADMIN_PINS"), dict):
+                            existing_pins.extend([str(v) for v in st.secrets["ADMIN_PINS"].values()])
 
                         if not final_admin_name:
                             st.error("Please select a person from the dropdown or enter a display name.")
@@ -6518,7 +7265,7 @@ elif selected_page == "🛡️ Audit & Admin PINs" and is_admin:
                             st.error("PIN / Password must be at least 4 characters.")
                         elif final_admin_name.lower() in existing_names_lower:
                             st.error(f"An admin account for '{final_admin_name}' already exists. Use the Edit panel on the right to update their PIN.")
-                        elif clean_new_pin in existing_pins:
+                        elif pin_already_in_use(clean_new_pin, existing_pins):
                             st.error("That PIN / Password is already assigned to another admin! Each admin must have a unique PIN so the system knows who is logged in.")
                         else:
                             conn = get_db_connection()
@@ -6527,30 +7274,35 @@ elif selected_page == "🛡️ Audit & Admin PINs" and is_admin:
                                 now_ts = get_station_timestamp_str()
                                 c.execute(
                                     "INSERT INTO Admin_Users (Admin_Name, Pin_Code, Role, Active, Created_At) VALUES (%s, %s, %s, %s, %s)",
-                                    (final_admin_name, clean_new_pin, new_role, True, now_ts)
+                                    (final_admin_name, hash_pin(clean_new_pin), new_role, True, now_ts)
                                 )
-                                log_audit_event(c, "Admin Access Created", station_today_str, f"Issued individual PIN for {final_admin_name} (Role: {new_role})")
+                                log_audit_event(c, "Admin Access Created", station_today_str, f"Issued individual hashed PIN for {final_admin_name} (Role: {new_role})")
                                 conn.commit()
                             finally:
                                 conn.close()
-                            st.success(f"✅ Issued individual PIN for **{final_admin_name}** ({new_role})!")
-                            time.sleep(1)
+                            st.success(f"✅ Issued individual hashed PIN for **{final_admin_name}** ({new_role})!")
+                            time.sleep(0.4)
                             st.rerun()
 
             with adm_col2:
-                st.markdown("##### ✏️ Edit, Deactivate, or Remove Admin")
+                st.markdown("##### ✏️ Edit, Reset PIN, Deactivate, or Remove Admin")
                 existing_admin_list = admin_users_df['admin_name'].tolist() if not admin_users_df.empty else []
                 sel_edit_admin = st.selectbox("Select Admin Account", ["-- Select --"] + existing_admin_list)
 
                 if sel_edit_admin != "-- Select --":
                     adm_row = admin_users_df[admin_users_df['admin_name'] == sel_edit_admin].iloc[0]
-                    curr_adm_pin = str(adm_row['pin_code'])
+                    curr_adm_pin_stored = str(adm_row['pin_code'])
                     curr_adm_role = str(adm_row.get('role', 'Shift Officer') or 'Shift Officer')
                     curr_adm_active = bool(adm_row.get('active', True))
                     role_opts = ["Shift Officer", "Full Admin"]
 
-                    with st.form("edit_admin_user_form"):
-                        upd_pin = st.text_input("PIN / Password", value=curr_adm_pin)
+                    with st.form("edit_admin_user_form", clear_on_submit=False):
+                        upd_pin = st.text_input(
+                            "Reset PIN / Password (Leave blank to keep current PIN)",
+                            value="",
+                            type="password",
+                            placeholder="Leave blank to keep existing hashed PIN"
+                        )
                         upd_role = st.selectbox("Permission Level", role_opts, index=role_opts.index(curr_adm_role) if curr_adm_role in role_opts else 0)
                         upd_active = st.checkbox("Account Active (Uncheck to temporarily revoke access)", value=curr_adm_active)
 
@@ -6558,25 +7310,34 @@ elif selected_page == "🛡️ Audit & Admin PINs" and is_admin:
                         if b_c1.form_submit_button("Save Admin Changes", type="primary"):
                             clean_upd_pin = upd_pin.strip()
                             other_pins = admin_users_df[admin_users_df['admin_name'] != sel_edit_admin]['pin_code'].astype(str).str.strip().tolist()
-                            if len(clean_upd_pin) < 4:
-                                st.error("PIN / Password must be at least 4 characters.")
-                            elif clean_upd_pin in other_pins:
+                            if ADMIN_PIN and sel_edit_admin != "Lambert (Master)":
+                                other_pins.append(ADMIN_PIN)
+                            if isinstance(st.secrets.get("ADMIN_PINS"), dict):
+                                other_pins.extend([str(v) for k, v in st.secrets["ADMIN_PINS"].items() if str(k) != sel_edit_admin])
+
+                            if clean_upd_pin and len(clean_upd_pin) < 4:
+                                st.error("New PIN / Password must be at least 4 characters.")
+                            elif clean_upd_pin and pin_already_in_use(clean_upd_pin, other_pins):
                                 st.error("That PIN / Password is already assigned to another admin! Each admin must have a unique PIN.")
                             else:
+                                final_pin_to_save = hash_pin(clean_upd_pin) if clean_upd_pin else (
+                                    curr_adm_pin_stored if is_hashed_pin(curr_adm_pin_stored) else hash_pin(curr_adm_pin_stored)
+                                )
                                 conn = get_db_connection()
                                 try:
                                     c = conn.cursor()
                                     c.execute(
                                         "UPDATE Admin_Users SET Pin_Code = %s, Role = %s, Active = %s, Created_At = %s WHERE Admin_Name = %s",
-                                        (clean_upd_pin, upd_role, upd_active, get_station_timestamp_str(), sel_edit_admin)
+                                        (final_pin_to_save, upd_role, upd_active, get_station_timestamp_str(), sel_edit_admin)
                                     )
                                     status_lbl = "Active" if upd_active else "Inactive"
-                                    log_audit_event(c, "Admin Access Updated", station_today_str, f"Updated admin {sel_edit_admin} (Role: {upd_role}, Status: {status_lbl})")
+                                    pin_note = ", PIN reset" if clean_upd_pin else ""
+                                    log_audit_event(c, "Admin Access Updated", station_today_str, f"Updated admin {sel_edit_admin} (Role: {upd_role}, Status: {status_lbl}{pin_note})")
                                     conn.commit()
                                 finally:
                                     conn.close()
                                 st.success(f"✅ Updated **{sel_edit_admin}**!")
-                                time.sleep(1)
+                                time.sleep(0.4)
                                 st.rerun()
 
                         if b_c2.form_submit_button("🗑️ Delete Admin"):
@@ -6591,6 +7352,10 @@ elif selected_page == "🛡️ Audit & Admin PINs" and is_admin:
                                     conn.commit()
                                 finally:
                                     conn.close()
+                                if st.session_state.get("auth_admin_name") == sel_edit_admin:
+                                    st.session_state.auth_admin_name = None
+                                    st.session_state.auth_admin_role = "Viewer"
+                                    st.session_state.auth_source = None
                                 st.success(f"Removed admin account **{sel_edit_admin}**.")
-                                time.sleep(1)
+                                time.sleep(0.4)
                                 st.rerun()
