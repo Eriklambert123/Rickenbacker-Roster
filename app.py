@@ -2225,7 +2225,7 @@ def get_empty_rigs():
     return rigs
 
 
-def apply_cross_staffing_and_watches(rigs, d_watches, oos_list_local):
+def apply_cross_staffing_and_watches(rigs, d_watches, oos_list_local, locked_ov_local=None):
     def is_empty(val):
         return val in ["", "VACANT"]
 
@@ -2335,6 +2335,92 @@ def apply_cross_staffing_and_watches(rigs, d_watches, oos_list_local):
                     rigs[target_rig]["Firefighter"] = person
                     placed = True
                     break
+
+    # 4. Enforce rank / seniority ordering on any in-service Crash truck manned by 2+ personnel:
+    #    Highest-ranking individual (Officer role tier, then lowest Seniority #, then Tie Breaker) -> Crew Chief,
+    #    next eligible Crash Driver -> Driver, 3rd person -> Firefighter.
+    #    Explicit manual seat locks on that Crash truck are preserved untouched.
+    locked_seats_set = set(locked_ov_local.keys()) if locked_ov_local else set()
+
+    def _crash_rank_key(person_name):
+        c_clean = clean_display_name(person_name)
+        ac_name = rigs.get("CH-222", {}).get("AC", "")
+        if not is_empty(ac_name) and clean_display_name(ac_name) == c_clean:
+            role_tier = 0
+        elif not is_empty(E_Capt) and clean_display_name(E_Capt) == c_clean:
+            role_tier = 1
+        elif not is_empty(R_CC) and clean_display_name(R_CC) == c_clean:
+            role_tier = 2
+        else:
+            role_tier = 3
+        p_meta = personnel_info.get(c_clean, {})
+        sen = int(p_meta.get("Seniority", 999))
+        tie = int(p_meta.get("Tie_Breaker", 9999))
+        return (role_tier, sen, tie, c_clean)
+
+    for target_rig in in_service_crashes:
+        seat_order = ["Crew Chief", "Driver", "Firefighter"]
+        occupied = [
+            (pos, rigs[target_rig].get(pos, ""))
+            for pos in seat_order
+            if not is_empty(rigs[target_rig].get(pos, ""))
+        ]
+        if len(occupied) < 2:
+            continue
+
+        locked_pos_map = {}
+        unlocked_people = []
+        for pos, p_val in occupied:
+            if f"{target_rig} | {pos}" in locked_seats_set:
+                locked_pos_map[pos] = p_val
+            else:
+                unlocked_people.append(p_val)
+
+        if not unlocked_people:
+            continue
+
+        unlocked_people.sort(key=_crash_rank_key)
+
+        for pos in seat_order:
+            if pos not in locked_pos_map and f"{target_rig} | {pos}" not in locked_seats_set:
+                rigs[target_rig][pos] = ""
+
+        remaining = list(unlocked_people)
+        need_cc = ("Crew Chief" not in locked_pos_map) and (f"{target_rig} | Crew Chief" not in locked_seats_set)
+        need_driver = ("Driver" not in locked_pos_map) and (f"{target_rig} | Driver" not in locked_seats_set)
+
+        if need_cc and need_driver:
+            elig_drivers = [p for p in remaining if is_seat_allowed(p, target_rig, "Driver")]
+            if len(elig_drivers) == 0:
+                rigs[target_rig]["Crew Chief"] = remaining.pop(0)
+                if remaining:
+                    rigs[target_rig]["Firefighter"] = remaining.pop(0)
+                if remaining:
+                    rigs[target_rig]["Driver"] = remaining.pop(0)
+            elif len(elig_drivers) == 1 and elig_drivers[0] == remaining[0]:
+                # Only the highest-ranking person is eligible to drive Crash trucks
+                rigs[target_rig]["Driver"] = remaining.pop(0)
+                if len(remaining) == 1:
+                    rigs[target_rig]["Firefighter"] = remaining.pop(0)
+                elif len(remaining) >= 2:
+                    rigs[target_rig]["Crew Chief"] = remaining.pop(0)
+                    rigs[target_rig]["Firefighter"] = remaining.pop(0)
+            else:
+                rigs[target_rig]["Crew Chief"] = remaining.pop(0)
+                drv_pick = next((p for p in remaining if is_seat_allowed(p, target_rig, "Driver")), remaining[0])
+                remaining.remove(drv_pick)
+                rigs[target_rig]["Driver"] = drv_pick
+                if remaining:
+                    rigs[target_rig]["Firefighter"] = remaining.pop(0)
+        else:
+            if need_cc and remaining:
+                rigs[target_rig]["Crew Chief"] = remaining.pop(0)
+            if need_driver and remaining:
+                drv_pick = next((p for p in remaining if is_seat_allowed(p, target_rig, "Driver")), remaining[0])
+                remaining.remove(drv_pick)
+                rigs[target_rig]["Driver"] = drv_pick
+            if remaining and is_empty(rigs[target_rig].get("Firefighter", "")) and f"{target_rig} | Firefighter" not in locked_seats_set:
+                rigs[target_rig]["Firefighter"] = remaining.pop(0)
 
     for wp in ["1200-1700", "1700-2200", "2200-0600", "0600-0700"]:
         if wp in d_watches:
@@ -2989,6 +3075,204 @@ on_duty_dropdown_list = sorted(
     )
 )
 
+def _fmt_hhmm(raw_t):
+    t = str(raw_t or "").replace(":", "").strip()
+    if len(t) == 3:
+        t = "0" + t
+    return t
+
+
+def get_transition_time_for_date(am_full, pm_full, date_str_local, ot_df_local, trades_df_local, leave_df_local, min_shift_hr=0.0):
+    """
+    Automatically detects the handoff time when `pm_full` relieves `am_full` on `date_str_local`,
+    inspecting OT start/end times, partial Leave start/end times, and Shift Trade start/end times.
+    When `min_shift_hr > 0` (e.g., 3rd coverage person relieving the 2nd coverage person), prioritizes
+    transitions chronologically after `min_shift_hr`.
+    """
+    am_n = clean_display_name(am_full) if am_full else ""
+    pm_n = clean_display_name(pm_full) if pm_full else ""
+
+    candidates = []
+
+    if pm_n and pm_n != "VACANT":
+        if not ot_df_local.empty:
+            for _, r in ot_df_local[ot_df_local['name'] == pm_n].iterrows():
+                st_str = _fmt_hhmm(r['start_time'])
+                if st_str and st_str != "0700":
+                    candidates.append((1, st_str))
+        if not trades_df_local.empty:
+            cond = (
+                ((trades_df_local['date_1'] == date_str_local) & (trades_df_local['name_2'] == pm_n)) |
+                ((trades_df_local['date_2'] == date_str_local) & (trades_df_local['name_1'] == pm_n))
+            )
+            for _, r in trades_df_local[cond].iterrows():
+                st_str = _fmt_hhmm(r['start_time'])
+                if st_str and st_str != "0700":
+                    candidates.append((1, st_str))
+        if not leave_df_local.empty:
+            for _, r in leave_df_local[leave_df_local['name'] == pm_n].iterrows():
+                if _fmt_hhmm(r['start_time']) == "0700" and float(r['total_hours']) < 24:
+                    et_str = _fmt_hhmm(r['end_time'])
+                    if et_str and et_str != "0700":
+                        candidates.append((2, et_str))
+
+    if am_n and am_n != "VACANT":
+        if not leave_df_local.empty:
+            for _, r in leave_df_local[leave_df_local['name'] == am_n].iterrows():
+                st_str = _fmt_hhmm(r['start_time'])
+                if st_str and st_str != "0700":
+                    candidates.append((1, st_str))
+        if not trades_df_local.empty:
+            cond_off = (
+                ((trades_df_local['date_1'] == date_str_local) & (trades_df_local['name_1'] == am_n)) |
+                ((trades_df_local['date_2'] == date_str_local) & (trades_df_local['name_2'] == am_n))
+            )
+            for _, r in trades_df_local[cond_off].iterrows():
+                st_str = _fmt_hhmm(r['start_time'])
+                if st_str and st_str != "0700":
+                    candidates.append((1, st_str))
+            cond_wrk = (
+                ((trades_df_local['date_1'] == date_str_local) & (trades_df_local['name_2'] == am_n)) |
+                ((trades_df_local['date_2'] == date_str_local) & (trades_df_local['name_1'] == am_n))
+            )
+            for _, r in trades_df_local[cond_wrk].iterrows():
+                et_str = _fmt_hhmm(r['end_time'])
+                if et_str and et_str != "0700" and float(r['total_hours']) < 24:
+                    candidates.append((1, et_str))
+        if not ot_df_local.empty:
+            for _, r in ot_df_local[ot_df_local['name'] == am_n].iterrows():
+                et_str = _fmt_hhmm(r['end_time'])
+                if et_str and et_str != "0700" and float(r['total_hours']) < 24:
+                    candidates.append((1, et_str))
+
+    if candidates:
+        # Prefer candidates strictly after min_shift_hr; among those, highest priority then earliest shift time
+        after_cands = [c for c in candidates if time_to_shift_hr(c[1]) > min_shift_hr + 0.01]
+        chosen_pool = after_cands if after_cands else candidates
+        chosen_pool.sort(key=lambda x: (x[0], time_to_shift_hr(x[1])))
+        return chosen_pool[0][1]
+
+    return "1500" if min_shift_hr < 8.0 else "2300"
+
+
+def get_transition_time(am_full, pm_full, min_shift_hr=0.0):
+    return get_transition_time_for_date(am_full, pm_full, target_date_str, ot_df, all_trades_df, leave_df, min_shift_hr=min_shift_hr)
+
+
+def format_member_display_for_date(raw_name, date_str_local, ot_df_local, trades_df_local):
+    """Ensures a member name includes their (OT), (Guard), or (Trade) badge if applicable on that date."""
+    if not raw_name or raw_name == "VACANT":
+        return "VACANT"
+    if "(" in str(raw_name):
+        return str(raw_name)
+    c_name = clean_display_name(raw_name)
+    if not ot_df_local.empty:
+        m_ot = ot_df_local[ot_df_local['name'] == c_name]
+        if not m_ot.empty:
+            ot_t = str(m_ot.iloc[0].get('ot_type', ''))
+            sfx = "Guard" if "Guard" in ot_t else "OT"
+            return f"{c_name} ({sfx})"
+    if not trades_df_local.empty:
+        cond = (
+            ((trades_df_local['date_1'] == date_str_local) & (trades_df_local['name_2'] == c_name)) |
+            ((trades_df_local['date_2'] == date_str_local) & (trades_df_local['name_1'] == c_name))
+        )
+        if not trades_df_local[cond].empty:
+            return f"{c_name} (Trade)"
+    return c_name
+
+
+def resolve_seat_chain_for_date(rig, pos, am_r_local, pm_r_local, segs_map_local, date_str_local, ot_df_local, trades_df_local, leave_df_local):
+    """
+    Returns an ordered list of `(display_name, start_time_hhmm)` tuples covering `(rig, pos)` across the 24h shift.
+    Supports 1, 2, 3, or 4+ people (e.g., [('Lambert', '0700'), ('Mefford (OT)', '1500'), ('Bissett (OT)', '0400')]).
+    """
+    raw_am = am_r_local.get(rig, {}).get(pos, "")
+    raw_pm = pm_r_local.get(rig, {}).get(pos, "")
+    am_n = raw_am if raw_am else "VACANT"
+    pm_n = raw_pm if raw_pm else "VACANT"
+
+    if rig == "ARO" and pos != "0700-1200 (Float)":
+        return [(am_n, "0700")]
+
+    seat_key = f"{rig} | {pos}"
+    raw_segs = segs_map_local.get(seat_key) if segs_map_local else None
+
+    if raw_segs and len(raw_segs) >= 2:
+        resolved_slots = []
+        n_slots = len(raw_segs)
+        for idx_s, (_, slot_name, t_tok) in enumerate(raw_segs):
+            if slot_name == "-- Auto --":
+                if idx_s == 0:
+                    disp_n = am_n
+                elif idx_s == n_slots - 1:
+                    disp_n = pm_n
+                else:
+                    disp_n = pm_n if pm_n != "VACANT" else am_n
+            else:
+                disp_n = format_member_display_for_date(slot_name, date_str_local, ot_df_local, trades_df_local)
+            if not disp_n:
+                disp_n = "VACANT"
+            resolved_slots.append((disp_n, t_tok))
+
+        # Collapse consecutive duplicate names while keeping the earliest start time
+        collapsed = []
+        for disp_n, t_tok in resolved_slots:
+            if collapsed and collapsed[-1][0] == disp_n:
+                continue
+            collapsed.append((disp_n, t_tok))
+
+        chain = [(collapsed[0][0], "0700")]
+        prev_shift_hr = 0.0
+        for idx_c in range(1, len(collapsed)):
+            curr_disp, t_tok = collapsed[idx_c]
+            prev_disp = chain[-1][0]
+            if t_tok and t_tok != "AUTO":
+                sw_t = _fmt_hhmm(t_tok)
+            else:
+                sw_t = get_transition_time_for_date(
+                    prev_disp, curr_disp, date_str_local,
+                    ot_df_local, trades_df_local, leave_df_local,
+                    min_shift_hr=prev_shift_hr
+                )
+            chain.append((curr_disp, sw_t))
+            prev_shift_hr = time_to_shift_hr(sw_t)
+        return chain
+
+    # If this is a cross-staffed rig (Crash truck or Tanker) without its own explicit override,
+    # inherit any 3+ person chain from the primary seat (E-221 / R-221) it cross-staffs!
+    if segs_map_local and (rig in CROSS_STAFF_RIGS or rig in temp_rigs):
+        for p_seat_key, p_segs in segs_map_local.items():
+            if len(p_segs) >= 3 and " | " in p_seat_key and not is_cross_staff_seat(p_seat_key):
+                p_rig, p_pos = p_seat_key.split(" | ", 1)
+                p_am = am_r_local.get(p_rig, {}).get(p_pos, "") or "VACANT"
+                p_pm = pm_r_local.get(p_rig, {}).get(p_pos, "") or "VACANT"
+                if clean_display_name(p_am) == clean_display_name(am_n) and clean_display_name(p_pm) == clean_display_name(pm_n):
+                    return resolve_seat_chain_for_date(
+                        p_rig, p_pos, am_r_local, pm_r_local, segs_map_local,
+                        date_str_local, ot_df_local, trades_df_local, leave_df_local
+                    )
+
+    if am_n == pm_n:
+        return [(am_n, "0700")]
+
+    sw_t = get_transition_time_for_date(am_n, pm_n, date_str_local, ot_df_local, trades_df_local, leave_df_local, min_shift_hr=0.0)
+    return [(am_n, "0700"), (pm_n, sw_t)]
+
+
+def format_seat_chain_text(chain, html_mode=False):
+    """Formats [(p1, '0700'), (p2, '1500'), (p3, '0400')] into 'p1 >> p2 (1500) >> p3 (0400)'."""
+    if not chain:
+        return "VACANT"
+    if len(chain) == 1:
+        return chain[0][0]
+    sep = " &raquo; " if html_mode else " >> "
+    parts = [chain[0][0]]
+    for p_name, t_str in chain[1:]:
+        parts.append(f"{p_name} ({t_str})")
+    return sep.join(parts)
+
+
 def simulate_single_date_roster(sim_dt, running_stats):
     """
     Computes the full AM/PM roster and Position_Log records for `sim_dt` using `running_stats`,
@@ -3157,8 +3441,8 @@ def simulate_single_date_roster(sim_dt, running_stats):
 
     sim_oos_list = get_oos_list_for_date(sim_str)
     s_am_r_raw, s_pm_r_raw = build_roster_assignment(s_am_c, s_pm_c, sim_ov_am, sim_ov_pm, running_stats, s_p_leaves, sim_ov_segs, oos_list_local=sim_oos_list)
-    s_am_r = apply_cross_staffing_and_watches(s_am_r_raw, sim_w_dict, sim_oos_list)
-    s_pm_r = apply_cross_staffing_and_watches(s_pm_r_raw, sim_w_dict, sim_oos_list)
+    s_am_r = apply_cross_staffing_and_watches(s_am_r_raw, sim_w_dict, sim_oos_list, locked_ov_local=sim_ov_am)
+    s_pm_r = apply_cross_staffing_and_watches(s_pm_r_raw, sim_w_dict, sim_oos_list, locked_ov_local=sim_ov_pm)
 
     records = []
     for rig, seats in s_am_r.items():
@@ -3332,8 +3616,8 @@ if selected_page == "📋 Daily Roster":
 
     try:
         am_rigs_raw, pm_rigs_raw = build_roster_assignment(am_crew, pm_crew, seat_to_override_am, seat_to_override_pm, effective_stat_lookup, partial_leaves, seat_to_override_segments, oos_list_local=oos_list)
-        am_roster = apply_cross_staffing_and_watches(am_rigs_raw, db_watches, oos_list)
-        pm_roster = apply_cross_staffing_and_watches(pm_rigs_raw, db_watches, oos_list)
+        am_roster = apply_cross_staffing_and_watches(am_rigs_raw, db_watches, oos_list, locked_ov_local=seat_to_override_am)
+        pm_roster = apply_cross_staffing_and_watches(pm_rigs_raw, db_watches, oos_list, locked_ov_local=seat_to_override_pm)
     except IndexError:
         roster_generation_error = True
 
@@ -3611,204 +3895,6 @@ if not roster_generation_error:
     ])
 else:
     eligible_aro_names = []
-
-
-def _fmt_hhmm(raw_t):
-    t = str(raw_t or "").replace(":", "").strip()
-    if len(t) == 3:
-        t = "0" + t
-    return t
-
-
-def get_transition_time_for_date(am_full, pm_full, date_str_local, ot_df_local, trades_df_local, leave_df_local, min_shift_hr=0.0):
-    """
-    Automatically detects the handoff time when `pm_full` relieves `am_full` on `date_str_local`,
-    inspecting OT start/end times, partial Leave start/end times, and Shift Trade start/end times.
-    When `min_shift_hr > 0` (e.g., 3rd coverage person relieving the 2nd coverage person), prioritizes
-    transitions chronologically after `min_shift_hr`.
-    """
-    am_n = clean_display_name(am_full) if am_full else ""
-    pm_n = clean_display_name(pm_full) if pm_full else ""
-
-    candidates = []
-
-    if pm_n and pm_n != "VACANT":
-        if not ot_df_local.empty:
-            for _, r in ot_df_local[ot_df_local['name'] == pm_n].iterrows():
-                st_str = _fmt_hhmm(r['start_time'])
-                if st_str and st_str != "0700":
-                    candidates.append((1, st_str))
-        if not trades_df_local.empty:
-            cond = (
-                ((trades_df_local['date_1'] == date_str_local) & (trades_df_local['name_2'] == pm_n)) |
-                ((trades_df_local['date_2'] == date_str_local) & (trades_df_local['name_1'] == pm_n))
-            )
-            for _, r in trades_df_local[cond].iterrows():
-                st_str = _fmt_hhmm(r['start_time'])
-                if st_str and st_str != "0700":
-                    candidates.append((1, st_str))
-        if not leave_df_local.empty:
-            for _, r in leave_df_local[leave_df_local['name'] == pm_n].iterrows():
-                if _fmt_hhmm(r['start_time']) == "0700" and float(r['total_hours']) < 24:
-                    et_str = _fmt_hhmm(r['end_time'])
-                    if et_str and et_str != "0700":
-                        candidates.append((2, et_str))
-
-    if am_n and am_n != "VACANT":
-        if not leave_df_local.empty:
-            for _, r in leave_df_local[leave_df_local['name'] == am_n].iterrows():
-                st_str = _fmt_hhmm(r['start_time'])
-                if st_str and st_str != "0700":
-                    candidates.append((1, st_str))
-        if not trades_df_local.empty:
-            cond_off = (
-                ((trades_df_local['date_1'] == date_str_local) & (trades_df_local['name_1'] == am_n)) |
-                ((trades_df_local['date_2'] == date_str_local) & (trades_df_local['name_2'] == am_n))
-            )
-            for _, r in trades_df_local[cond_off].iterrows():
-                st_str = _fmt_hhmm(r['start_time'])
-                if st_str and st_str != "0700":
-                    candidates.append((1, st_str))
-            cond_wrk = (
-                ((trades_df_local['date_1'] == date_str_local) & (trades_df_local['name_2'] == am_n)) |
-                ((trades_df_local['date_2'] == date_str_local) & (trades_df_local['name_1'] == am_n))
-            )
-            for _, r in trades_df_local[cond_wrk].iterrows():
-                et_str = _fmt_hhmm(r['end_time'])
-                if et_str and et_str != "0700" and float(r['total_hours']) < 24:
-                    candidates.append((1, et_str))
-        if not ot_df_local.empty:
-            for _, r in ot_df_local[ot_df_local['name'] == am_n].iterrows():
-                et_str = _fmt_hhmm(r['end_time'])
-                if et_str and et_str != "0700" and float(r['total_hours']) < 24:
-                    candidates.append((1, et_str))
-
-    if candidates:
-        # Prefer candidates strictly after min_shift_hr; among those, highest priority then earliest shift time
-        after_cands = [c for c in candidates if time_to_shift_hr(c[1]) > min_shift_hr + 0.01]
-        chosen_pool = after_cands if after_cands else candidates
-        chosen_pool.sort(key=lambda x: (x[0], time_to_shift_hr(x[1])))
-        return chosen_pool[0][1]
-
-    return "1500" if min_shift_hr < 8.0 else "2300"
-
-
-def get_transition_time(am_full, pm_full, min_shift_hr=0.0):
-    return get_transition_time_for_date(am_full, pm_full, target_date_str, ot_df, all_trades_df, leave_df, min_shift_hr=min_shift_hr)
-
-
-def format_member_display_for_date(raw_name, date_str_local, ot_df_local, trades_df_local):
-    """Ensures a member name includes their (OT), (Guard), or (Trade) badge if applicable on that date."""
-    if not raw_name or raw_name == "VACANT":
-        return "VACANT"
-    if "(" in str(raw_name):
-        return str(raw_name)
-    c_name = clean_display_name(raw_name)
-    if not ot_df_local.empty:
-        m_ot = ot_df_local[ot_df_local['name'] == c_name]
-        if not m_ot.empty:
-            ot_t = str(m_ot.iloc[0].get('ot_type', ''))
-            sfx = "Guard" if "Guard" in ot_t else "OT"
-            return f"{c_name} ({sfx})"
-    if not trades_df_local.empty:
-        cond = (
-            ((trades_df_local['date_1'] == date_str_local) & (trades_df_local['name_2'] == c_name)) |
-            ((trades_df_local['date_2'] == date_str_local) & (trades_df_local['name_1'] == c_name))
-        )
-        if not trades_df_local[cond].empty:
-            return f"{c_name} (Trade)"
-    return c_name
-
-
-def resolve_seat_chain_for_date(rig, pos, am_r_local, pm_r_local, segs_map_local, date_str_local, ot_df_local, trades_df_local, leave_df_local):
-    """
-    Returns an ordered list of `(display_name, start_time_hhmm)` tuples covering `(rig, pos)` across the 24h shift.
-    Supports 1, 2, 3, or 4+ people (e.g., [('Lambert', '0700'), ('Mefford (OT)', '1500'), ('Bissett (OT)', '0400')]).
-    """
-    raw_am = am_r_local.get(rig, {}).get(pos, "")
-    raw_pm = pm_r_local.get(rig, {}).get(pos, "")
-    am_n = raw_am if raw_am else "VACANT"
-    pm_n = raw_pm if raw_pm else "VACANT"
-
-    if rig == "ARO" and pos != "0700-1200 (Float)":
-        return [(am_n, "0700")]
-
-    seat_key = f"{rig} | {pos}"
-    raw_segs = segs_map_local.get(seat_key) if segs_map_local else None
-
-    if raw_segs and len(raw_segs) >= 2:
-        resolved_slots = []
-        n_slots = len(raw_segs)
-        for idx_s, (_, slot_name, t_tok) in enumerate(raw_segs):
-            if slot_name == "-- Auto --":
-                if idx_s == 0:
-                    disp_n = am_n
-                elif idx_s == n_slots - 1:
-                    disp_n = pm_n
-                else:
-                    disp_n = pm_n if pm_n != "VACANT" else am_n
-            else:
-                disp_n = format_member_display_for_date(slot_name, date_str_local, ot_df_local, trades_df_local)
-            if not disp_n:
-                disp_n = "VACANT"
-            resolved_slots.append((disp_n, t_tok))
-
-        # Collapse consecutive duplicate names while keeping the earliest start time
-        collapsed = []
-        for disp_n, t_tok in resolved_slots:
-            if collapsed and collapsed[-1][0] == disp_n:
-                continue
-            collapsed.append((disp_n, t_tok))
-
-        chain = [(collapsed[0][0], "0700")]
-        prev_shift_hr = 0.0
-        for idx_c in range(1, len(collapsed)):
-            curr_disp, t_tok = collapsed[idx_c]
-            prev_disp = chain[-1][0]
-            if t_tok and t_tok != "AUTO":
-                sw_t = _fmt_hhmm(t_tok)
-            else:
-                sw_t = get_transition_time_for_date(
-                    prev_disp, curr_disp, date_str_local,
-                    ot_df_local, trades_df_local, leave_df_local,
-                    min_shift_hr=prev_shift_hr
-                )
-            chain.append((curr_disp, sw_t))
-            prev_shift_hr = time_to_shift_hr(sw_t)
-        return chain
-
-    # If this is a cross-staffed rig (Crash truck or Tanker) without its own explicit override,
-    # inherit any 3+ person chain from the primary seat (E-221 / R-221) it cross-staffs!
-    if segs_map_local and (rig in CROSS_STAFF_RIGS or rig in temp_rigs):
-        for p_seat_key, p_segs in segs_map_local.items():
-            if len(p_segs) >= 3 and " | " in p_seat_key and not is_cross_staff_seat(p_seat_key):
-                p_rig, p_pos = p_seat_key.split(" | ", 1)
-                p_am = am_r_local.get(p_rig, {}).get(p_pos, "") or "VACANT"
-                p_pm = pm_r_local.get(p_rig, {}).get(p_pos, "") or "VACANT"
-                if clean_display_name(p_am) == clean_display_name(am_n) and clean_display_name(p_pm) == clean_display_name(pm_n):
-                    return resolve_seat_chain_for_date(
-                        p_rig, p_pos, am_r_local, pm_r_local, segs_map_local,
-                        date_str_local, ot_df_local, trades_df_local, leave_df_local
-                    )
-
-    if am_n == pm_n:
-        return [(am_n, "0700")]
-
-    sw_t = get_transition_time_for_date(am_n, pm_n, date_str_local, ot_df_local, trades_df_local, leave_df_local, min_shift_hr=0.0)
-    return [(am_n, "0700"), (pm_n, sw_t)]
-
-
-def format_seat_chain_text(chain, html_mode=False):
-    """Formats [(p1, '0700'), (p2, '1500'), (p3, '0400')] into 'p1 >> p2 (1500) >> p3 (0400)'."""
-    if not chain:
-        return "VACANT"
-    if len(chain) == 1:
-        return chain[0][0]
-    sep = " &raquo; " if html_mode else " >> "
-    parts = [chain[0][0]]
-    for p_name, t_str in chain[1:]:
-        parts.append(f"{p_name} ({t_str})")
-    return sep.join(parts)
 
 
 day_of_week = target_date.strftime("%A")
@@ -4708,6 +4794,97 @@ if selected_page == "📋 Daily Roster":
             st.rerun()
 
         st.markdown("<br>", unsafe_allow_html=True)
+        st.markdown("##### ⚠️ Seat Eligibility & Restrictions")
+        st.caption("Select any firefighter to customize which seat assignments they are eligible for (including ARO, Officer seats, Structural Drivers, Backseats, Crash Trucks, and Tanker). **Checked = Eligible, Unchecked = Ineligible.**")
+
+        @_ui_fragment
+        def _render_seat_eligibility_selector():
+            rest_candidates = on_duty_dropdown_list + [n for n in all_names if n not in on_duty_dropdown_list]
+            r_person = st.selectbox("Select Firefighter", rest_candidates, key="rest_p_sel")
+            curr_p_blocked = get_person_blocked_seats(r_person)
+            curr_p_note = str(personnel_info.get(r_person, {}).get('Restriction_Note', '') or '').strip()
+
+            with st.form(f"quick_seat_restriction_form_{r_person}", clear_on_submit=False):
+                new_blocked_set = render_seat_eligibility_checkboxes(f"qr_elig_{r_person}", curr_p_blocked)
+                r_note = st.text_input(
+                    "Reason / Supervisor Note (Optional)",
+                    value=curr_p_note,
+                    placeholder="e.g., New hire — backseat only until signed off, or remedial driver training",
+                    key=f"rest_note_in_{r_person}"
+                )
+                if st.form_submit_button("💾 Save Seat Eligibility", type="primary", use_container_width=True):
+                    encoded_rest = encode_blocked_seats(new_blocked_set)
+                    summary_rest = format_restriction_summary(encoded_rest)
+                    clean_note = r_note.strip() if encoded_rest != "None" else ""
+                    conn = get_db_connection()
+                    try:
+                        c = conn.cursor()
+                        r_p_rows = all_personnel_df[all_personnel_df['name'] == r_person]
+                        if not r_p_rows.empty and 'id' in r_p_rows.columns:
+                            c.execute(
+                                "UPDATE Personnel SET Seat_Restriction = %s, Restriction_Note = %s WHERE id = %s",
+                                (encoded_rest, clean_note, int(r_p_rows.iloc[0]['id']))
+                            )
+                        else:
+                            c.execute(
+                                "UPDATE Personnel SET Seat_Restriction = %s, Restriction_Note = %s WHERE Name = %s",
+                                (encoded_rest, clean_note, r_person)
+                            )
+                        action_lbl = "Seat Restriction Cleared" if encoded_rest == "None" else "Seat Eligibility Updated"
+                        log_audit_event(
+                            c,
+                            action_lbl,
+                            target_date_str,
+                            f"{r_person}: {summary_rest}" + (f" (Note: {clean_note})" if clean_note else "")
+                        )
+                        conn.commit()
+                    finally:
+                        conn.close()
+                    st.success(f"Updated seat eligibility for {r_person}!")
+                    time.sleep(0.5)
+                    trigger_full_rerun()
+
+        rest_col1, rest_col2 = st.columns([1.2, 1])
+        with rest_col1:
+            _render_seat_eligibility_selector()
+
+        with rest_col2:
+            restricted_df = all_personnel_df[all_personnel_df['seat_restriction'].apply(lambda v: len(parse_blocked_seats(v)) > 0)].sort_values(by=['shift', 'seniority'])
+            if restricted_df.empty:
+                st.info("No personnel currently have active seat restrictions — everyone is eligible for all seats.")
+            else:
+                for _, rp in restricted_df.iterrows():
+                    with st.container(border=True):
+                        rc1, rc2 = st.columns([4, 1.35])
+                        on_duty_tag = " 🟢 *(On-Duty Today)*" if rp['name'] in on_duty_dropdown_list else f" *({rp['shift']}-Shift)*"
+                        note_line = f"  \n📝 *{rp['restriction_note']}*" if str(rp.get('restriction_note', '') or '').strip() else ""
+                        rest_disp = format_restriction_summary(rp['seat_restriction'])
+                        rc1.markdown(
+                            f"⚠️ **{rp['name']}**{on_duty_tag}  \n"
+                            f"`{rest_disp}`{note_line}"
+                        )
+                        if rc2.button("✅ All Eligible", key=f"clr_rest_{rp.get('id', rp['name'])}", use_container_width=True, help="Check all seats and restore to normal rotation"):
+                            conn = get_db_connection()
+                            try:
+                                c = conn.cursor()
+                                if 'id' in rp and pd.notna(rp['id']):
+                                    c.execute(
+                                        "UPDATE Personnel SET Seat_Restriction = 'None', Restriction_Note = '' WHERE id = %s",
+                                        (int(rp['id']),)
+                                    )
+                                else:
+                                    c.execute(
+                                        "UPDATE Personnel SET Seat_Restriction = 'None', Restriction_Note = '' WHERE Name = %s",
+                                        (rp['name'],)
+                                    )
+                                log_audit_event(c, "Seat Restriction Cleared", target_date_str, f"Restored {rp['name']} to all seats eligible")
+                                conn.commit()
+                            finally:
+                                conn.close()
+                            st.rerun()
+
+        st.divider()
+        st.markdown("<br>", unsafe_allow_html=True)
         st.markdown("##### 🔧 Quick Manual Overrides & Admin Crew Addition (Garver / McNamara)")
         st.caption("Lock any personnel (including Capt. Garver & AC McNamara even when manning is ≥ 9) into a specific seat, or select **➕ Add to Active Shift Crew (Auto-Assign Seat)** to add Garver or McNamara to the shift rotation.")
         ov_col1, ov_col2 = st.columns([1, 1])
@@ -4809,96 +4986,6 @@ if selected_page == "📋 Daily Roster":
                                 c = conn.cursor()
                                 c.execute("DELETE FROM Manual_Overrides WHERE id = %s", (ov['id'],))
                                 log_audit_event(c, "Seat Lock Removed", target_date_str, f"Removed lock: {ov['name']} -> {seat_disp} ({per_badge})")
-                                conn.commit()
-                            finally:
-                                conn.close()
-                            st.rerun()
-
-        st.markdown("<br>", unsafe_allow_html=True)
-        st.markdown("##### ⚠️ Seat Eligibility & Restrictions")
-        st.caption("Select any firefighter to customize which seat assignments they are eligible for (including ARO, Officer seats, Structural Drivers, Backseats, Crash Trucks, and Tanker). **Checked = Eligible, Unchecked = Ineligible.**")
-
-        @_ui_fragment
-        def _render_seat_eligibility_selector():
-            rest_candidates = on_duty_dropdown_list + [n for n in all_names if n not in on_duty_dropdown_list]
-            r_person = st.selectbox("Select Firefighter", rest_candidates, key="rest_p_sel")
-            curr_p_blocked = get_person_blocked_seats(r_person)
-            curr_p_note = str(personnel_info.get(r_person, {}).get('Restriction_Note', '') or '').strip()
-
-            with st.form(f"quick_seat_restriction_form_{r_person}", clear_on_submit=False):
-                new_blocked_set = render_seat_eligibility_checkboxes(f"qr_elig_{r_person}", curr_p_blocked)
-                r_note = st.text_input(
-                    "Reason / Supervisor Note (Optional)",
-                    value=curr_p_note,
-                    placeholder="e.g., New hire — backseat only until signed off, or remedial driver training",
-                    key=f"rest_note_in_{r_person}"
-                )
-                if st.form_submit_button("💾 Save Seat Eligibility", type="primary", use_container_width=True):
-                    encoded_rest = encode_blocked_seats(new_blocked_set)
-                    summary_rest = format_restriction_summary(encoded_rest)
-                    clean_note = r_note.strip() if encoded_rest != "None" else ""
-                    conn = get_db_connection()
-                    try:
-                        c = conn.cursor()
-                        r_p_rows = all_personnel_df[all_personnel_df['name'] == r_person]
-                        if not r_p_rows.empty and 'id' in r_p_rows.columns:
-                            c.execute(
-                                "UPDATE Personnel SET Seat_Restriction = %s, Restriction_Note = %s WHERE id = %s",
-                                (encoded_rest, clean_note, int(r_p_rows.iloc[0]['id']))
-                            )
-                        else:
-                            c.execute(
-                                "UPDATE Personnel SET Seat_Restriction = %s, Restriction_Note = %s WHERE Name = %s",
-                                (encoded_rest, clean_note, r_person)
-                            )
-                        action_lbl = "Seat Restriction Cleared" if encoded_rest == "None" else "Seat Eligibility Updated"
-                        log_audit_event(
-                            c,
-                            action_lbl,
-                            target_date_str,
-                            f"{r_person}: {summary_rest}" + (f" (Note: {clean_note})" if clean_note else "")
-                        )
-                        conn.commit()
-                    finally:
-                        conn.close()
-                    st.success(f"Updated seat eligibility for {r_person}!")
-                    time.sleep(0.5)
-                    trigger_full_rerun()
-
-        rest_col1, rest_col2 = st.columns([1.2, 1])
-        with rest_col1:
-            _render_seat_eligibility_selector()
-
-        with rest_col2:
-            restricted_df = all_personnel_df[all_personnel_df['seat_restriction'].apply(lambda v: len(parse_blocked_seats(v)) > 0)].sort_values(by=['shift', 'seniority'])
-            if restricted_df.empty:
-                st.info("No personnel currently have active seat restrictions — everyone is eligible for all seats.")
-            else:
-                for _, rp in restricted_df.iterrows():
-                    with st.container(border=True):
-                        rc1, rc2 = st.columns([4, 1.35])
-                        on_duty_tag = " 🟢 *(On-Duty Today)*" if rp['name'] in on_duty_dropdown_list else f" *({rp['shift']}-Shift)*"
-                        note_line = f"  \n📝 *{rp['restriction_note']}*" if str(rp.get('restriction_note', '') or '').strip() else ""
-                        rest_disp = format_restriction_summary(rp['seat_restriction'])
-                        rc1.markdown(
-                            f"⚠️ **{rp['name']}**{on_duty_tag}  \n"
-                            f"`{rest_disp}`{note_line}"
-                        )
-                        if rc2.button("✅ All Eligible", key=f"clr_rest_{rp.get('id', rp['name'])}", use_container_width=True, help="Check all seats and restore to normal rotation"):
-                            conn = get_db_connection()
-                            try:
-                                c = conn.cursor()
-                                if 'id' in rp and pd.notna(rp['id']):
-                                    c.execute(
-                                        "UPDATE Personnel SET Seat_Restriction = 'None', Restriction_Note = '' WHERE id = %s",
-                                        (int(rp['id']),)
-                                    )
-                                else:
-                                    c.execute(
-                                        "UPDATE Personnel SET Seat_Restriction = 'None', Restriction_Note = '' WHERE Name = %s",
-                                        (rp['name'],)
-                                    )
-                                log_audit_event(c, "Seat Restriction Cleared", target_date_str, f"Restored {rp['name']} to all seats eligible")
                                 conn.commit()
                             finally:
                                 conn.close()
