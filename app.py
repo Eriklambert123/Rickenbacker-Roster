@@ -2631,6 +2631,109 @@ def find_overlapping_entries(cur, table_name, date_str_val, person_name, start_t
     return conflicts
 
 
+def compute_absence_state_for_date(leave_df_local, trades_df_local, date_str_local):
+    """
+    Computes exact 240-slice (6-minute resolution across 0700-0700) absence state per person
+    for all leaves and traded-off windows on `date_str_local`.
+    Prevents multiple partial leaves (e.g., 0700-1500 + 1700-2000) or 12h/16h partial leaves
+    from falsely marking a working firefighter as full-day absent or hiding them from dropdowns.
+    """
+    leave_masks = {}
+    trade_masks = {}
+    partial_names = set()
+
+    def _apply_mask(mask_dict, p_name, s_t, e_t, hrs_v):
+        cn = clean_display_name(p_name)
+        if not cn:
+            return
+        if cn not in mask_dict:
+            mask_dict[cn] = [0] * 240
+        s_i, e_i = get_shift_slice_bounds(s_t, e_t, hrs_v)
+        for idx_sl in range(s_i, e_i):
+            mask_dict[cn][idx_sl] = 1
+
+    if leave_df_local is not None and not leave_df_local.empty:
+        for _, l_row in leave_df_local.iterrows():
+            hrs_f = float(l_row['total_hours'])
+            _apply_mask(leave_masks, l_row['name'], l_row['start_time'], l_row['end_time'], hrs_f)
+            if hrs_f < 24.0:
+                partial_names.add(clean_display_name(l_row['name']))
+
+    if trades_df_local is not None and not trades_df_local.empty:
+        for _, t_row in trades_df_local.iterrows():
+            hrs_f = float(t_row['total_hours'])
+            if t_row['date_1'] == date_str_local:
+                _apply_mask(trade_masks, t_row['name_1'], t_row['start_time'], t_row['end_time'], hrs_f)
+                if hrs_f < 24.0:
+                    partial_names.add(clean_display_name(t_row['name_1']))
+            if t_row['date_2'] == date_str_local:
+                _apply_mask(trade_masks, t_row['name_2'], t_row['start_time'], t_row['end_time'], hrs_f)
+                if hrs_f < 24.0:
+                    partial_names.add(clean_display_name(t_row['name_2']))
+
+    all_abs_names = set(leave_masks.keys()).union(trade_masks.keys())
+    abs_am = set()
+    abs_pm = set()
+    full_am_abs = set()
+    full_pm_abs = set()
+    full_day_abs = set()
+    total_masks = {}
+
+    for cn in all_abs_names:
+        lm = leave_masks.get(cn)
+        tm = trade_masks.get(cn)
+        comb = [
+            1 if ((lm[i] if lm else 0) or (tm[i] if tm else 0)) else 0
+            for i in range(240)
+        ]
+        total_masks[cn] = comb
+        am_hrs = sum(comb[0:80]) / 10.0
+        pm_hrs = sum(comb[80:240]) / 10.0
+        tot_hrs = am_hrs + pm_hrs
+
+        is_full_24 = (tot_hrs >= 24.0)
+        is_full_am = (am_hrs >= 8.0)
+        is_full_pm = (pm_hrs >= 16.0)
+
+        if is_full_24:
+            full_day_abs.add(cn)
+            full_am_abs.add(cn)
+            full_pm_abs.add(cn)
+            abs_am.add(cn)
+            abs_pm.add(cn)
+            continue
+
+        if is_full_am:
+            full_am_abs.add(cn)
+            abs_am.add(cn)
+            # Works at least some of PM since tot_hrs < 24.0
+        elif is_full_pm:
+            full_pm_abs.add(cn)
+            abs_pm.add(cn)
+            # Works at least some of AM since tot_hrs < 24.0
+        elif am_hrs > 0.0 and pm_hrs == 0.0:
+            abs_am.add(cn)
+        elif pm_hrs > 0.0 and am_hrs == 0.0:
+            if pm_hrs >= 6.0:
+                abs_pm.add(cn)
+        else:
+            # Spans both AM & PM partially while working parts of both
+            if am_hrs >= 4.0 and am_hrs >= pm_hrs:
+                abs_am.add(cn)
+            elif pm_hrs >= 8.0 and pm_hrs > am_hrs:
+                abs_pm.add(cn)
+
+    return {
+        "abs_am": abs_am,
+        "abs_pm": abs_pm,
+        "full_am_abs": full_am_abs,
+        "full_pm_abs": full_pm_abs,
+        "full_day_abs": full_day_abs,
+        "partial_names": list(partial_names),
+        "total_masks": total_masks,
+    }
+
+
 
 
 personnel_info = {}
@@ -3532,49 +3635,32 @@ def build_roster_assignment(am_c, pm_c, am_ov_local, pm_ov_local, stats_local, p
     return am_r, pm_r
 
 
-# --- PRESENCE CALCULATION ---
-leaves_am = set()
-leaves_pm = set()
-partial_leaves = []
-if not leave_df.empty:
-    for _, l in leave_df.iterrows():
-        am, pm = parse_time(l['start_time'], l['end_time'], float(l['total_hours']), is_absence=True)
-        if am:
-            leaves_am.add(l['name'])
-        if pm:
-            leaves_pm.add(l['name'])
-        if float(l['total_hours']) < 24.0:
-            partial_leaves.append(l['name'])
+# --- PRESENCE CALCULATION (EXACT 240-SLICE MULTI-LEAVE AWARE) ---
+abs_state_today = compute_absence_state_for_date(leave_df, all_trades_df, target_date_str)
+leaves_am = set(abs_state_today["abs_am"])
+leaves_pm = set(abs_state_today["abs_pm"])
+full_am_absent_today = set(abs_state_today["full_am_abs"])
+full_pm_absent_today = set(abs_state_today["full_pm_abs"])
+full_day_absent_today = set(abs_state_today["full_day_abs"])
+today_absence_masks = abs_state_today["total_masks"]
+partial_leaves = list(abs_state_today["partial_names"])
 
 trades_am_off, trades_pm_off = set(), set()
 trades_am_work, trades_pm_work = {}, {}
 
 if not all_trades_df.empty:
     for _, t in all_trades_df.iterrows():
-        am_off, pm_off = parse_time(t['start_time'], t['end_time'], float(t['total_hours']), is_absence=True)
         am_wrk, pm_wrk = parse_time(t['start_time'], t['end_time'], float(t['total_hours']), is_absence=False)
         if t['date_1'] == target_date_str:
-            if am_off:
-                trades_am_off.add(t['name_1'])
             if am_wrk:
                 trades_am_work[t['name_2']] = "Trade"
-            if pm_off:
-                trades_pm_off.add(t['name_1'])
             if pm_wrk:
                 trades_pm_work[t['name_2']] = "Trade"
-            if float(t['total_hours']) < 24.0:
-                partial_leaves.append(t['name_1'])
         if t['date_2'] == target_date_str:
-            if am_off:
-                trades_am_off.add(t['name_2'])
             if am_wrk:
                 trades_am_work[t['name_1']] = "Trade"
-            if pm_off:
-                trades_pm_off.add(t['name_2'])
             if pm_wrk:
                 trades_pm_work[t['name_1']] = "Trade"
-            if float(t['total_hours']) < 24.0:
-                partial_leaves.append(t['name_2'])
 
 ot_am_work, ot_pm_work = {}, {}
 if not ot_df.empty:
@@ -3646,9 +3732,9 @@ while len(am_crew) < 9 and len(admin_am) > 0:
 while len(pm_crew) < 9 and len(admin_pm) > 0:
     pm_crew.append(admin_pm.pop(0))
 
-# Auto-unlock any stale seat locks for FULL-DAY leave (24h absent) or overlapping ARO watches on target_date
-full_day_leave_names_today = leaves_am.intersection(leaves_pm)
-any_leave_names_today = leaves_am.union(leaves_pm)
+# Auto-unlock any stale seat locks for overlapping leave or ARO watches on target_date
+full_day_leave_names_today = set(full_day_absent_today)
+any_leave_names_today = set(today_absence_masks.keys())
 if any_leave_names_today:
     stale_ov_ids_to_drop = set()
     if not overrides_df.empty and not leave_df.empty:
@@ -3712,16 +3798,16 @@ if any_leave_names_today:
             db_watches = dict(zip(aro_watch_df['watch_period'], aro_watch_df['name'])) if not aro_watch_df.empty else {}
         seat_to_override_am, seat_to_override_pm, seat_to_override_segments = build_override_maps(overrides_df, return_segments=True)
 
-# Defensive filter: ensure no lock ever applies to someone who is on leave or traded off for that period
+# Defensive filter: only drop locks if a member is completely absent for that entire block (0h worked)
+# Partial/split-leave members (e.g., off 0700-1500 & 1700-2000, working 1500-1700 & 2000-0700) keep their valid working locks.
 seat_to_override_am = {
     s: n for s, n in seat_to_override_am.items()
-    if n == "VACANT" or (clean_display_name(n) not in leaves_am and clean_display_name(n) not in trades_am_off)
+    if n == "VACANT" or clean_display_name(n) not in full_am_absent_today
 }
 seat_to_override_pm = {
     s: n for s, n in seat_to_override_pm.items()
-    if n == "VACANT" or (clean_display_name(n) not in leaves_pm and clean_display_name(n) not in trades_pm_off)
+    if n == "VACANT" or clean_display_name(n) not in full_pm_absent_today
 }
-full_day_absent_today = (leaves_am.intersection(leaves_pm)).union(trades_am_off.intersection(trades_pm_off))
 filtered_segments_today = {}
 for s_key, segs in seat_to_override_segments.items():
     kept = []
@@ -3733,15 +3819,14 @@ for s_key, segs in seat_to_override_segments.items():
         filtered_segments_today[s_key] = kept
 seat_to_override_segments = filtered_segments_today
 
-# Also include any Admin personnel (e.g., Garver, McNamara) who were manually locked into a seat or manually added to today's crew even when manning >= 9
-# Strictly exclude anyone who is on leave or traded off during that block!
+# Also include any Admin or partial-shift personnel manually locked into a seat (unless completely absent for that entire block)
 forced_am_names = {
     clean_display_name(v) for v in seat_to_override_am.values()
-    if v and v != "VACANT" and clean_display_name(v) not in leaves_am and clean_display_name(v) not in trades_am_off
+    if v and v != "VACANT" and clean_display_name(v) not in full_am_absent_today
 }
 forced_pm_names = {
     clean_display_name(v) for v in seat_to_override_pm.values()
-    if v and v != "VACANT" and clean_display_name(v) not in leaves_pm and clean_display_name(v) not in trades_pm_off
+    if v and v != "VACANT" and clean_display_name(v) not in full_pm_absent_today
 }
 
 existing_am_clean = {clean_display_name(p["Name"]) for p in am_crew}
@@ -3759,17 +3844,35 @@ for f_name in forced_pm_names:
 am_crew.sort(key=lambda x: x["Seniority"])
 pm_crew.sort(key=lambda x: x["Seniority"])
 
+# Anyone assigned to today's shift who works at least part of the 24h shift (not full-day absent) is always selectable in dropdowns
+partial_working_shift_members = {
+    clean_display_name(p_row['name'])
+    for _, p_row in personnel_df.iterrows()
+    if personnel_info.get(clean_display_name(p_row['name']), {}).get("Staffs_Trucks", True)
+    and clean_display_name(p_row['name']) not in full_day_absent_today
+    and not (
+        str(p_row.get('shift', '')).upper() == 'ADMIN'
+        and not is_admin_pm_active(p_row, current_weekday, target_date_str)
+        and clean_display_name(p_row['name']) in full_am_absent_today
+    )
+}
 truck_eligible_admins = {
     n for n, meta in personnel_info.items()
     if is_person_active_on_date(n, target_date_str)
     and get_effective_assignment_on_date(n, target_date_str)[1] == "Admin"
     and meta.get("Staffs_Trucks", True)
-    and not (n in leaves_am and n in leaves_pm)
+    and n not in full_day_absent_today
+    and not (
+        not is_admin_pm_active({"name": n, "shift": "ADMIN", "admin_24h_day": meta.get("Admin_24h_Day", "None")}, current_weekday, target_date_str)
+        and n in full_am_absent_today
+    )
 }
 all_on_duty = set([p["Name"] for p in am_crew] + [p["Name"] for p in pm_crew])
 on_duty_dropdown_list = sorted(
     list(
-        set([clean_display_name(n) for n in all_on_duty if n != "VACANT"]).union(truck_eligible_admins)
+        set([clean_display_name(n) for n in all_on_duty if n != "VACANT"])
+        .union(partial_working_shift_members)
+        .union(truck_eligible_admins)
     )
 )
 
@@ -3809,7 +3912,7 @@ def get_transition_time_for_date(am_full, pm_full, date_str_local, ot_df_local, 
                     candidates.append((1, st_str))
         if not leave_df_local.empty:
             for _, r in leave_df_local[leave_df_local['name'] == pm_n].iterrows():
-                if _fmt_hhmm(r['start_time']) == "0700" and float(r['total_hours']) < 24:
+                if float(r['total_hours']) < 24:
                     et_str = _fmt_hhmm(r['end_time'])
                     if et_str and et_str != "0700":
                         candidates.append((2, et_str))
@@ -3991,44 +4094,28 @@ def simulate_single_date_roster(sim_dt, running_stats):
 
     sim_pdf = get_active_personnel_df_for_date(sim_dt, sim_shift)
 
-    s_l_am, s_l_pm, s_p_leaves = set(), set(), []
-    if not l_df.empty:
-        for _, l in l_df.iterrows():
-            am, pm = parse_time(l['start_time'], l['end_time'], float(l['total_hours']), is_absence=True)
-            if am:
-                s_l_am.add(l['name'])
-            if pm:
-                s_l_pm.add(l['name'])
-            if float(l['total_hours']) < 24.0:
-                s_p_leaves.append(l['name'])
+    s_abs_state = compute_absence_state_for_date(l_df, t_df, sim_str)
+    s_l_am = set(s_abs_state["abs_am"])
+    s_l_pm = set(s_abs_state["abs_pm"])
+    s_full_am_abs = set(s_abs_state["full_am_abs"])
+    s_full_pm_abs = set(s_abs_state["full_pm_abs"])
+    s_full_day_abs = set(s_abs_state["full_day_abs"])
+    s_p_leaves = list(s_abs_state["partial_names"])
 
     s_t_am_off, s_t_pm_off, s_t_am_w, s_t_pm_w = set(), set(), {}, {}
     if not t_df.empty:
         for _, t in t_df.iterrows():
-            am_off, pm_off = parse_time(t['start_time'], t['end_time'], float(t['total_hours']), is_absence=True)
             am_wrk, pm_wrk = parse_time(t['start_time'], t['end_time'], float(t['total_hours']), is_absence=False)
             if t['date_1'] == sim_str:
-                if am_off:
-                    s_t_am_off.add(t['name_1'])
                 if am_wrk:
                     s_t_am_w[t['name_2']] = "Trade"
-                if pm_off:
-                    s_t_pm_off.add(t['name_1'])
                 if pm_wrk:
                     s_t_pm_w[t['name_2']] = "Trade"
-                if float(t['total_hours']) < 24.0:
-                    s_p_leaves.append(t['name_1'])
             if t['date_2'] == sim_str:
-                if am_off:
-                    s_t_am_off.add(t['name_2'])
                 if am_wrk:
                     s_t_am_w[t['name_1']] = "Trade"
-                if pm_off:
-                    s_t_pm_off.add(t['name_2'])
                 if pm_wrk:
                     s_t_pm_w[t['name_1']] = "Trade"
-                if float(t['total_hours']) < 24.0:
-                    s_p_leaves.append(t['name_2'])
 
     s_o_am, s_o_pm = {}, {}
     if not o_df.empty:
@@ -4099,12 +4186,17 @@ def simulate_single_date_roster(sim_dt, running_stats):
 
     sim_ov_am = {
         s: n for s, n in sim_ov_am.items()
-        if n == "VACANT" or (clean_display_name(n) not in s_l_am and clean_display_name(n) not in s_t_am_off)
+        if n == "VACANT" or clean_display_name(n) not in s_full_am_abs
     }
     sim_ov_pm = {
         s: n for s, n in sim_ov_pm.items()
-        if n == "VACANT" or (clean_display_name(n) not in s_l_pm and clean_display_name(n) not in s_t_pm_off)
+        if n == "VACANT" or clean_display_name(n) not in s_full_pm_abs
     }
+    sim_ov_segs = {
+        sk: [seg for seg in segs if clean_display_name(seg[1]) in ("-- Auto --", "VACANT") or clean_display_name(seg[1]) not in s_full_day_abs]
+        for sk, segs in sim_ov_segs.items()
+    }
+    sim_ov_segs = {sk: segs for sk, segs in sim_ov_segs.items() if segs}
     if not l_df.empty and sim_w_dict:
         sim_w_dict = {
             wp: wn for wp, wn in sim_w_dict.items()
@@ -4115,11 +4207,11 @@ def simulate_single_date_roster(sim_dt, running_stats):
         }
     s_forced_am = {
         clean_display_name(v) for v in sim_ov_am.values()
-        if v and v != "VACANT" and clean_display_name(v) not in s_l_am and clean_display_name(v) not in s_t_am_off
+        if v and v != "VACANT" and clean_display_name(v) not in s_full_am_abs
     }
     s_forced_pm = {
         clean_display_name(v) for v in sim_ov_pm.values()
-        if v and v != "VACANT" and clean_display_name(v) not in s_l_pm and clean_display_name(v) not in s_t_pm_off
+        if v and v != "VACANT" and clean_display_name(v) not in s_full_pm_abs
     }
 
     s_ex_am_clean = {clean_display_name(p["Name"]) for p in s_am_c}
@@ -4571,8 +4663,45 @@ scheduled_leave_str = ", ".join(scheduled_leave_list) if scheduled_leave_list el
 scheduled_ot_str = ", ".join([s.split(":")[0].replace("✅ ", "") for s in scheduled_ot_list]) if scheduled_ot_list else "None"
 scheduled_trades_str = ", ".join(scheduled_trades_list) if scheduled_trades_list else "None"
 
-total_on_duty_am = len(am_crew)
-total_on_duty_pm = len(pm_crew)
+def _count_crew_present_at_slice(crew_list_local, slice_idx_chk):
+    cnt_val = 0
+    for member_obj in crew_list_local:
+        raw_n = str(member_obj["Name"])
+        cn = clean_display_name(raw_n)
+        if "(OT)" in raw_n or "(Guard)" in raw_n:
+            if not ot_df.empty:
+                m_rows = ot_df[ot_df['name'].apply(clean_display_name) == cn]
+                if not m_rows.empty:
+                    if not any(
+                        get_shift_slice_bounds(r['start_time'], r['end_time'], r['total_hours'])[0]
+                        <= slice_idx_chk
+                        < get_shift_slice_bounds(r['start_time'], r['end_time'], r['total_hours'])[1]
+                        for _, r in m_rows.iterrows()
+                    ):
+                        continue
+        elif "(Trade)" in raw_n:
+            if not all_trades_df.empty:
+                t_cond = (
+                    ((all_trades_df['date_1'] == target_date_str) & (all_trades_df['name_2'].apply(clean_display_name) == cn))
+                    | ((all_trades_df['date_2'] == target_date_str) & (all_trades_df['name_1'].apply(clean_display_name) == cn))
+                )
+                t_rows = all_trades_df[t_cond]
+                if not t_rows.empty:
+                    if not any(
+                        get_shift_slice_bounds(r['start_time'], r['end_time'], r['total_hours'])[0]
+                        <= slice_idx_chk
+                        < get_shift_slice_bounds(r['start_time'], r['end_time'], r['total_hours'])[1]
+                        for _, r in t_rows.iterrows()
+                    ):
+                        continue
+        abs_m = today_absence_masks.get(cn)
+        if abs_m and abs_m[slice_idx_chk] == 1:
+            continue
+        cnt_val += 1
+    return cnt_val
+
+total_on_duty_am = _count_crew_present_at_slice(am_crew, 0)
+total_on_duty_pm = _count_crew_present_at_slice(pm_crew, 80)
 
 if total_on_duty_am == total_on_duty_pm:
     manning_disp = str(total_on_duty_am)
