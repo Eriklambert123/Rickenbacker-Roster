@@ -1,4 +1,4 @@
-# Rickenbacker Fire Department Management (v20 - Complete Release)
+# Rickenbacker Fire Department Management (v21 - Bulk Leave Import & Schedule Updates)
 import streamlit as st
 import psycopg2
 from psycopg2 import pool as pg_pool
@@ -600,6 +600,659 @@ B_SHIFT_2027_TRAINING_EVENTS = [
 ]
 
 
+
+
+# --- BULK LEAVE CALENDAR PARSER & OFFICIAL 2027 PRELOAD ---
+MCNAMARA_THU_EFFECTIVE_DATE = "2027-01-14"
+
+LEAVE_CALENDAR_NON_LEAVE_KEYWORDS = [
+    "air show", "live fire", "burn day", "last day",
+    "daylight savings", "time change", "vertex42", "calendars",
+    "pp end", "holiday", "notes"
+]
+
+LEAVE_NAME_ALIASES = {
+    "moller": "moeller",
+    "oneil": "payne",
+    "oneal": "payne",
+}
+
+
+def _norm_leave_hhmm(tok):
+    d = re.sub(r"\D", "", str(tok or ""))
+    if not d:
+        return "0700"
+    if len(d) <= 2:
+        return f"{int(d):02d}00"
+    if len(d) == 3:
+        return "0" + d
+    return d[:4]
+
+
+def resolve_leave_personnel_name(raw_name, personnel_df_local, day_shift=None):
+    """
+    Maps a calendar shorthand name (e.g., 'Roach, M', 'P. Roach', 'Moller', 'Mcnamara')
+    to the exact `Personnel.Name` stored in Supabase. Returns `(matched_name, is_exact_match)`.
+    """
+    clean = re.sub(r"\s+", " ", str(raw_name or "")).strip()
+    if not clean:
+        return "", False
+
+    low = clean.lower()
+    low_np = re.sub(r"[.,']", "", low).strip()
+    low_np = LEAVE_NAME_ALIASES.get(low_np, low_np)
+
+    if personnel_df_local is None or personnel_df_local.empty:
+        return clean, False
+
+    rows_info = [
+        (str(r['name']).strip(), str(r.get('shift', '') or '').strip().upper())
+        for _, r in personnel_df_local.iterrows()
+    ]
+
+    # 1. Exact case-insensitive match
+    for dbn, _ in rows_info:
+        if dbn.lower() == low:
+            return dbn, True
+
+    # 2. Punctuation-stripped match
+    for dbn, _ in rows_info:
+        if re.sub(r"[.,']", "", dbn.lower()).strip() == low_np:
+            return dbn, True
+
+    # 3. Special disambiguation for Matthew Roach (B-Shift) vs Paul Roach (A-Shift)
+    if "roach" in low_np:
+        toks = low_np.split()
+        want_m = any(t in ("m", "matt", "matthew") for t in toks) or (not any(t in ("p", "paul") for t in toks) and str(day_shift or "").upper() == "B")
+        want_p = any(t in ("p", "paul") for t in toks) or (not any(t in ("m", "matt", "matthew") for t in toks) and str(day_shift or "").upper() == "A")
+        for dbn, dbsh in rows_info:
+            d_np = re.sub(r"[.,']", "", dbn.lower()).strip()
+            if "roach" not in d_np:
+                continue
+            d_toks = d_np.split()
+            if want_m and (any(t in ("m", "matt", "matthew") for t in d_toks) or dbsh == "B"):
+                return dbn, True
+            if want_p and (any(t in ("p", "paul") for t in d_toks) or dbsh == "A"):
+                return dbn, True
+
+    # 4. Last-name token match
+    for dbn, _ in rows_info:
+        d_np = re.sub(r"[.,']", "", dbn.lower()).strip()
+        if d_np == low_np or (low_np and d_np.split()[-1] == low_np):
+            return dbn, True
+
+    return clean, False
+
+
+def parse_leave_calendar_workbook(uploaded_file, personnel_df_local):
+    """
+    Parses either:
+      (a) A Vertex42-style 12-month RFD Leave Calendar workbook (tabs Jan..Dec), OR
+      (b) A flat Excel table with Target_Date / Name columns.
+    Returns `(parsed_rows_list, skipped_notes_list)` where each parsed row is a dict ready for review/import.
+    """
+    import openpyxl
+
+    uploaded_file.seek(0)
+    wb = openpyxl.load_workbook(uploaded_file, data_only=True)
+    sheet_names = wb.sheetnames
+
+    anchor_dt_local = datetime.date(2026, 9, 16)
+    month_abbrevs = {"jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"}
+
+    # Check if this is a monthly calendar workbook
+    is_monthly_cal = any(s.strip().lower()[:3] in month_abbrevs for s in sheet_names)
+    parsed_rows = []
+    skipped_notes = []
+    seen_keys = set()
+
+    if is_monthly_cal:
+        # Detect primary calendar year from first valid date cell across sheets
+        primary_year = None
+        for sn in sheet_names:
+            ws_y = wb[sn]
+            for r in range(1, min(15, ws_y.max_row + 1)):
+                for c in range(1, min(15, ws_y.max_column + 1)):
+                    v = ws_y.cell(r, c).value
+                    if isinstance(v, (datetime.datetime, datetime.date)) and v.year >= 2020:
+                        primary_year = v.year
+                        break
+                if primary_year:
+                    break
+            if primary_year:
+                break
+        if not primary_year:
+            primary_year = get_station_today().year
+
+        for sname in sheet_names:
+            ws = wb[sname]
+            is_dec_sheet = sname.strip().lower().startswith("dec")
+            # Locate date header rows dynamically
+            date_rows = []
+            for r in range(4, ws.max_row + 1):
+                for c in range(1, min(15, ws.max_column + 1), 2):
+                    v = ws.cell(r, c).value
+                    if isinstance(v, (datetime.datetime, datetime.date)):
+                        if r not in date_rows:
+                            date_rows.append(r)
+            date_rows.sort()
+
+            for idx_dr, dr in enumerate(date_rows):
+                next_dr = date_rows[idx_dr + 1] if idx_dr + 1 < len(date_rows) else ws.max_row + 1
+                for c in range(1, min(15, ws.max_column + 1), 2):
+                    dt_val = ws.cell(dr, c).value
+                    if dt_val is None:
+                        continue
+                    if isinstance(dt_val, (datetime.datetime, datetime.date)):
+                        dt_date = dt_val.date() if isinstance(dt_val, datetime.datetime) else dt_val
+                        # Handle Excel 1900-01-01 / 1900-01-02 rollover typed into Dec tab's Jan next-year cells
+                        if is_dec_sheet and dt_date.year == 1900:
+                            dt_date = datetime.date(primary_year + 1, 1, dt_date.day)
+                    elif isinstance(dt_val, (int, float)) and is_dec_sheet and idx_dr == len(date_rows) - 1:
+                        day_i = int(dt_val)
+                        if 1 <= day_i <= 14:
+                            dt_date = datetime.date(primary_year + 1, 1, day_i)
+                        else:
+                            continue
+                    else:
+                        continue
+
+                    d_str = dt_date.strftime("%Y-%m-%d")
+                    sh = ["A", "B", "C"][(dt_date - anchor_dt_local).days % 3]
+
+                    for rr in range(dr + 1, min(next_dr, dr + 5)):
+                        for cc in (c, c + 1):
+                            if cc > ws.max_column:
+                                continue
+                            val = ws.cell(rr, cc).value
+                            if val is None or str(val).strip() == "":
+                                continue
+                            s = re.sub(r"\s+", " ", str(val)).strip()
+                            s_low = s.lower()
+                            if any(k in s_low for k in LEAVE_CALENDAR_NON_LEAVE_KEYWORDS):
+                                skipped_notes.append((d_str, s))
+                                continue
+
+                            leave_type = "Annual Leave"
+                            start_t, end_t, hours = "0700", "0700", 24.0
+                            flag_parts = []
+                            work = s
+
+                            m_time = re.search(r"\(?\s*(\d{2,4})\s*-\s*(\d{2,4})\s*\)?", work)
+                            if m_time:
+                                start_t = _norm_leave_hhmm(m_time.group(1))
+                                end_t = _norm_leave_hhmm(m_time.group(2))
+                                hours = calc_hours(start_t, end_t)
+                                work = (work[:m_time.start()] + " " + work[m_time.end():]).strip()
+
+                            m_type = re.search(r"\b(sl|pl|physical|mil|military|ul|union|bl|bereavement|med|medical)\b", work, re.I)
+                            if m_type:
+                                tok = m_type.group(1).lower()
+                                tmap = {
+                                    "sl": "Sick Leave", "pl": "Personal Leave", "physical": "NFPA Physical",
+                                    "mil": "Military Leave", "military": "Military Leave",
+                                    "ul": "Union Leave", "union": "Union Leave",
+                                    "bl": "Bereavement Leave", "bereavement": "Bereavement Leave",
+                                    "med": "Medical Leave", "medical": "Medical Leave",
+                                }
+                                leave_type = tmap[tok]
+                                work = (work[:m_type.start()] + " " + work[m_type.end():]).strip()
+
+                            m_num = re.search(r"\b(\d+(?:\.\d+)?)\s*$", work)
+                            if m_num:
+                                num_val = float(m_num.group(1))
+                                work = work[:m_num.start()].strip()
+                                if num_val >= 24.0:
+                                    start_t, end_t, hours = "0700", "0700", 24.0
+                                elif num_val <= 1.0:
+                                    hours = num_val
+                                    end_hr = int(7 + num_val) % 24
+                                    start_t, end_t = "0700", f"{end_hr:02d}00"
+                                    flag_parts.append(f"Check shorthand '{int(num_val) if num_val % 1 == 0 else num_val}'")
+                                else:
+                                    hours = num_val
+                                    end_hr = int(7 + num_val) % 24
+                                    start_t, end_t = "0700", f"{end_hr:02d}00"
+
+                            matched_name, is_ok = resolve_leave_personnel_name(work, personnel_df_local, day_shift=sh)
+                            if not is_ok:
+                                flag_parts.append("Name not in Personnel")
+                            if dt_date.year != primary_year:
+                                flag_parts.append(f"{dt_date.year} rollover")
+
+                            key = (d_str, matched_name, start_t, end_t)
+                            if key in seen_keys:
+                                continue
+                            seen_keys.add(key)
+
+                            parsed_rows.append({
+                                "Import": True,
+                                "Target_Date": d_str,
+                                "Shift": sh,
+                                "Name": matched_name,
+                                "Leave_Type": leave_type,
+                                "Start_Time": start_t,
+                                "End_Time": end_t,
+                                "Total_Hours": float(hours),
+                                "Calendar_Text": s,
+                                "Notes": "; ".join(flag_parts),
+                            })
+    else:
+        # Flat table fallback (expects Date + Name columns)
+        uploaded_file.seek(0)
+        flat_df = pd.read_excel(uploaded_file)
+        col_map = {str(c).strip().lower(): c for c in flat_df.columns}
+        dt_col = col_map.get("target_date") or col_map.get("date")
+        nm_col = col_map.get("name") or col_map.get("personnel")
+        lt_col = col_map.get("leave_type") or col_map.get("type")
+        st_col = col_map.get("start_time") or col_map.get("start")
+        et_col = col_map.get("end_time") or col_map.get("end")
+        hr_col = col_map.get("total_hours") or col_map.get("hours")
+        if dt_col and nm_col:
+            for _, row in flat_df.iterrows():
+                if pd.isna(row[dt_col]) or pd.isna(row[nm_col]):
+                    continue
+                try:
+                    dt_date = pd.to_datetime(row[dt_col]).date()
+                except Exception:
+                    continue
+                d_str = dt_date.strftime("%Y-%m-%d")
+                sh = ["A", "B", "C"][(dt_date - anchor_dt_local).days % 3]
+                raw_n = str(row[nm_col]).strip()
+                matched_name, is_ok = resolve_leave_personnel_name(raw_n, personnel_df_local, day_shift=sh)
+                lt_val = str(row[lt_col]).strip() if (lt_col and pd.notna(row[lt_col])) else "Annual Leave"
+                st_val = _norm_leave_hhmm(row[st_col]) if (st_col and pd.notna(row[st_col])) else "0700"
+                et_val = _norm_leave_hhmm(row[et_col]) if (et_col and pd.notna(row[et_col])) else "0700"
+                hr_val = float(row[hr_col]) if (hr_col and pd.notna(row[hr_col])) else calc_hours(st_val, et_val)
+                parsed_rows.append({
+                    "Import": True,
+                    "Target_Date": d_str,
+                    "Shift": sh,
+                    "Name": matched_name,
+                    "Leave_Type": lt_val,
+                    "Start_Time": st_val,
+                    "End_Time": et_val,
+                    "Total_Hours": hr_val,
+                    "Calendar_Text": raw_n,
+                    "Notes": "" if is_ok else "Name not in Personnel",
+                })
+
+    parsed_rows.sort(key=lambda x: (x["Target_Date"], x["Name"], x["Start_Time"]))
+    return parsed_rows, skipped_notes
+
+
+RFD_2027_LEAVE_ENTRIES = [
+    ('2027-01-01', 'Garver', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-01-01', 'McKee', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-01-02', 'McJunkin', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-01-02', 'Moore', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-01-04', 'Atkins', 'Sick Leave', '0700', '0700', 24.0),
+    ('2027-01-07', 'Atkins', 'Sick Leave', '0700', '0700', 24.0),
+    ('2027-01-09', 'Mefford', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-01-10', 'Atkins', 'Sick Leave', '0700', '0700', 24.0),
+    ('2027-01-12', 'Martin', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-01-13', 'Atkins', 'Sick Leave', '0700', '0700', 24.0),
+    ('2027-01-13', 'Ross', 'NFPA Physical', '0700', '0700', 24.0),
+    ('2027-01-16', 'Hurst', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-01-16', 'McKee', 'Personal Leave', '0700', '0700', 24.0),
+    ('2027-01-19', 'Eagle', 'NFPA Physical', '0700', '0700', 24.0),
+    ('2027-01-19', 'Hurst', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-01-20', 'Moore', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-01-22', 'Atkins', 'Sick Leave', '0700', '0700', 24.0),
+    ('2027-01-24', 'Mefford', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-01-25', 'Atkins', 'Sick Leave', '0700', '0700', 24.0),
+    ('2027-01-27', 'Elswick', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-01-27', 'Rickord', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-01-28', 'Hurst', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-01-28', 'McNamara', 'Annual Leave', '1500', '0700', 16.0),
+    ('2027-01-30', 'Buzzard', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-01-30', 'Rickord', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-02-03', 'Atkins', 'Sick Leave', '0700', '0700', 24.0),
+    ('2027-02-08', 'Martin', 'Annual Leave', '2100', '0700', 10.0),
+    ('2027-02-09', 'Atkins', 'Sick Leave', '0700', '0700', 24.0),
+    ('2027-02-10', 'Conrad', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-02-10', 'Roach P', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-02-12', 'Atkins', 'Sick Leave', '0700', '0700', 24.0),
+    ('2027-02-13', 'Moeller', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-02-13', 'Proffitt', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-02-14', 'Lambert', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-02-14', 'Payne', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-02-15', 'Staggs', 'Annual Leave', '0700', '1500', 8.0),
+    ('2027-02-16', 'Moeller', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-02-16', 'Proffitt', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-02-17', 'Lambert', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-02-17', 'Martin', 'Annual Leave', '1700', '0700', 14.0),
+    ('2027-02-18', 'Bissett', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-02-19', 'Proffitt', 'Annual Leave', '0700', '1500', 8.0),
+    ('2027-02-20', 'Lambert', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-02-21', 'Bissett', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-02-21', 'Finch', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-02-23', 'Mefford', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-02-27', 'Finch', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-02-28', 'McJunkin', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-03-04', 'Buzzard', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-03-04', 'Downing', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-03-05', 'Slonaker', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-03-07', 'Buzzard', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-03-07', 'Payne', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-03-08', 'Slonaker', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-03-10', 'Martin', 'Annual Leave', '1500', '0700', 16.0),
+    ('2027-03-11', 'Slonaker', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-03-12', 'Blom', 'Annual Leave', '0700', '1900', 12.0),
+    ('2027-03-12', 'Conrad', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-03-13', 'Lambert', 'Annual Leave', '0700', '1900', 12.0),
+    ('2027-03-14', 'Slonaker', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-03-15', 'Conrad', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-03-20', 'Finch', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-03-21', 'Riley', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-03-21', 'Roach P', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-03-22', 'Mefford', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-03-24', 'Garver', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-03-24', 'Moore', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-03-25', 'Garver', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-03-25', 'McNamara', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-03-25', 'Mefford', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-03-26', 'Bissett', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-03-26', 'Garver', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-03-26', 'Hurst', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-03-27', 'Blom', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-03-27', 'McJunkin', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-03-28', 'Payne', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-03-28', 'Roach M', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-03-29', 'Bissett', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-03-29', 'Hurst', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-03-30', 'McJunkin', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-04-01', 'Bissett', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-04-01', 'Hurst', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-04-04', 'Bissett', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-04-04', 'Finch', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-04-10', 'Finch', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-04-11', 'Riley', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-04-15', 'Mefford', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-04-16', 'Eagle', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-04-17', 'Conrad', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-04-17', 'McJunkin', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-04-18', 'Mefford', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-04-18', 'Schaefer', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-04-20', 'Johnson', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-04-23', 'Johnson', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-04-24', 'Rickord', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-04-24', 'Schaefer', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-04-25', 'Eagle', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-04-25', 'Finch', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-05-01', 'Finch', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-05-04', 'Finch', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-05-07', 'Finch', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-05-08', 'Roach P', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-05-09', 'Payne', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-05-09', 'Roach M', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-05-14', 'Blom', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-05-14', 'Riley', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-05-15', 'Downing', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-05-15', 'Lambert', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-05-16', 'Finch', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-05-17', 'Blom', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-05-18', 'Lambert', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-05-19', 'Bissett', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-05-19', 'Finch', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-05-21', 'Downing', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-05-21', 'Martin', 'Annual Leave', '0700', '1500', 8.0),
+    ('2027-05-21', 'Mefford', 'Annual Leave', '1500', '2300', 8.0),
+    ('2027-05-22', 'Bissett', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-05-22', 'Finch', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-05-23', 'Proffitt', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-05-24', 'Payne', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-05-25', 'Finch', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-05-26', 'Conrad', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-05-26', 'Roach P', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-05-28', 'Eagle', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-05-28', 'Finch', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-05-28', 'Garver', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-05-29', 'Moeller', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-05-29', 'Riley', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-05-30', 'Downing', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-05-30', 'Roach M', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-05-31', 'Garver', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-05-31', 'Hurst', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-05-31', 'Slonaker', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-06-02', 'Martin', 'Annual Leave', '0700', '1100', 4.0),
+    ('2027-06-05', 'Lambert', 'Annual Leave', '0700', '1900', 12.0),
+    ('2027-06-05', 'Roach M', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-06-07', 'Blom', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-06-07', 'Garver', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-06-07', 'Riley', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-06-08', 'Garver', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-06-08', 'Roach M', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-06-09', 'Garver', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-06-09', 'Staggs', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-06-10', 'Blom', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-06-10', 'Garver', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-06-10', 'Riley', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-06-11', 'Garver', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-06-11', 'Roach M', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-06-12', 'Staggs', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-06-13', 'McJunkin', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-06-13', 'Proffitt', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-06-14', 'Downing', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-06-14', 'Garver', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-06-15', 'Garver', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-06-15', 'Staggs', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-06-16', 'Garver', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-06-16', 'Proffitt', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-06-17', 'Downing', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-06-17', 'Garver', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-06-18', 'Eagle', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-06-18', 'Garver', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-06-18', 'Guilliams', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-06-19', 'Conrad', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-06-19', 'Moeller', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-06-20', 'Rickord', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-06-20', 'Roach M', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-06-21', 'Staggs', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-06-22', 'Conrad', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-06-22', 'Moeller', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-06-23', 'Buzzard', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-06-23', 'Roach M', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-06-24', 'Staggs', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-06-25', 'Conrad', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-06-25', 'Moeller', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-06-26', 'Buzzard', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-06-26', 'Roach M', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-06-27', 'Staggs', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-06-28', 'Blom', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-06-29', 'Lambert', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-06-30', 'Ross', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-06-30', 'Staggs', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-07-01', 'Blom', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-07-02', 'Rickord', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-07-02', 'Roach M', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-07-03', 'Hurst', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-07-03', 'Ross', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-07-04', 'McJunkin', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-07-04', 'Moeller', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-07-05', 'Schaefer', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-07-06', 'Garver', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-07-06', 'Hurst', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-07-06', 'Ross', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-07-12', 'Slonaker', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-07-12', 'Staggs', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-07-13', 'Moore', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-07-14', 'Lambert', 'Annual Leave', '0700', '1900', 12.0),
+    ('2027-07-14', 'Schaefer', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-07-15', 'Guilliams', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-07-15', 'Slonaker', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-07-16', 'Moore', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-07-16', 'Riley', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-07-17', 'Lambert', 'Annual Leave', '0700', '1900', 12.0),
+    ('2027-07-17', 'Roach M', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-07-18', 'Guilliams', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-07-18', 'Slonaker', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-07-19', 'McJunkin', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-07-19', 'Proffitt', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-07-20', 'Lambert', 'Annual Leave', '0700', '1900', 12.0),
+    ('2027-07-20', 'Roach M', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-07-21', 'Slonaker', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-07-21', 'Staggs', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-07-22', 'Conrad', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-07-22', 'McJunkin', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-07-23', 'Lambert', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-07-23', 'Roach M', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-07-24', 'Eagle', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-07-24', 'Slonaker', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-07-25', 'McJunkin', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-07-25', 'Moore', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-07-26', 'Buzzard', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-07-26', 'Downing', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-07-27', 'Slonaker', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-07-28', 'Conrad', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-07-28', 'Moore', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-07-29', 'Downing', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-07-29', 'Elswick', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-07-30', 'Slonaker', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-07-31', 'Conrad', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-07-31', 'Moore', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-08-01', 'Roach M', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-08-02', 'Guilliams', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-08-04', 'Elswick', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-08-06', 'Blom', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-08-06', 'Riley', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-08-07', 'Lambert', 'Annual Leave', '0700', '1900', 12.0),
+    ('2027-08-07', 'Rickord', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-08-08', 'Ross', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-08-10', 'Elswick', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-08-12', 'Blom', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-08-13', 'Buzzard', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-08-13', 'Martin', 'Annual Leave', '0700', '1100', 4.0),
+    ('2027-08-15', 'Moore', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-08-15', 'Riley', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-08-16', 'Buzzard', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-08-16', 'Downing', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-08-17', 'Guilliams', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-08-18', 'Napier', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-08-19', 'Buzzard', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-08-19', 'Downing', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-08-20', 'Guilliams', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-08-21', 'Blom', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-08-21', 'Proffitt', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-08-22', 'Rickord', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-08-28', 'Elswick', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-08-28', 'Rickord', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-09-03', 'Schaefer', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-09-04', 'Bissett', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-09-04', 'Eagle', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-09-05', 'McJunkin', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-09-05', 'Proffitt', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-09-06', 'Downing', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-09-07', 'Eagle', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-09-09', 'Downing', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-09-09', 'Elswick', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-09-10', 'Guilliams', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-09-10', 'Slonaker', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-09-11', 'Blom', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-09-11', 'Riley', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-09-12', 'Lambert', 'Annual Leave', '0700', '1900', 12.0),
+    ('2027-09-13', 'Guilliams', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-09-16', 'Guilliams', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-09-18', 'Elswick', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-09-18', 'Rickord', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-09-21', 'Buzzard', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-09-22', 'Ross', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-09-25', 'Ross', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-09-28', 'Ross', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-10-02', 'Blom', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-10-04', 'Hurst', 'Annual Leave', '0700', '2300', 16.0),
+    ('2027-10-05', 'Moore', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-10-06', 'Rickord', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-10-08', 'Moore', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-10-08', 'Proffitt', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-10-09', 'Elswick', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-10-09', 'Rickord', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-10-11', 'Moore', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-10-12', 'Rickord', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-10-12', 'Schaefer', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-10-13', 'Garver', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-10-14', 'Garver', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-10-14', 'McNamara', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-10-14', 'Roach P', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-10-15', 'Garver', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-10-15', 'Schaefer', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-10-17', 'Moeller', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-10-17', 'Riley', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-10-20', 'Moeller', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-10-20', 'Riley', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-10-21', 'Elswick', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-10-23', 'McJunkin', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-10-23', 'Moeller', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-10-26', 'Johnson', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-10-28', 'Hurst', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-10-29', 'Johnson', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-10-29', 'Napier', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-10-30', 'Martin', 'Annual Leave', '1500', '0700', 16.0),
+    ('2027-10-30', 'Mefford', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-10-31', 'Ross', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-11-01', 'Roach P', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-11-03', 'Eagle', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-11-06', 'Ross', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-11-09', 'Ross', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-11-10', 'Napier', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-11-11', 'Garver', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-11-11', 'McNamara', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-11-11', 'Payne', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-11-12', 'Guilliams', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-11-12', 'Ross', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-11-13', 'Conrad', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-11-13', 'Proffitt', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-11-17', 'Buzzard', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-11-20', 'Martin', 'Annual Leave', '0700', '1900', 12.0),
+    ('2027-11-20', 'Mefford', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-11-22', 'Moeller', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-11-22', 'Roach P', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-11-24', 'Garver', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-11-24', 'Hurst', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-11-25', 'Garver', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-11-25', 'McNamara', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-11-25', 'Moeller', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-11-25', 'Moore', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-11-26', 'Elswick', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-11-26', 'Garver', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-11-26', 'Payne', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-11-27', 'Hurst', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-11-27', 'Slonaker', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-11-28', 'Moeller', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-11-28', 'Riley', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-11-30', 'Guilliams', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-12-03', 'Bissett', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-12-05', 'Downing', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-12-06', 'Bissett', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-12-17', 'Buzzard', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-12-19', 'Napier', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-12-20', 'Schaefer', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-12-22', 'Proffitt', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-12-22', 'Riley', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-12-23', 'Martin', 'Annual Leave', '0700', '1100', 4.0),
+    ('2027-12-23', 'Schaefer', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-12-24', 'Eagle', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-12-24', 'Hurst', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-12-25', 'McJunkin', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-12-25', 'Moore', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-12-26', 'Buzzard', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-12-26', 'Downing', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-12-27', 'Garver', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-12-28', 'Blom', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-12-28', 'Garver', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-12-28', 'McJunkin', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-12-29', 'Garver', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-12-29', 'Payne', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-12-30', 'Garver', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-12-31', 'Garver', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-12-31', 'McJunkin', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-12-31', 'Moore', 'Annual Leave', '0700', '0700', 24.0),
+    ('2028-01-01', 'Elswick', 'Annual Leave', '0700', '0700', 24.0),
+    ('2028-01-01', 'Payne', 'Annual Leave', '0700', '0700', 24.0),
+    ('2028-01-02', 'Hurst', 'Annual Leave', '0700', '0700', 24.0),
+]
+
+
 def clean_display_name(name_str):
     if not name_str:
         return ""
@@ -684,10 +1337,11 @@ def parse_time(start_str, end_str, hrs, is_absence=True):
         return True, True
 
 
-def is_admin_pm_active(person_row, weekday_int):
+def is_admin_pm_active(person_row, weekday_int, check_date_str=None):
     """
     Evaluates whether an Admin schedule member works the PM block (24-hour shift day)
-    using the data-driven admin_24h_day column, with fallback support for existing records.
+    using the data-driven admin_24h_day column, with date-aware handling for AC McNamara's
+    permanent move from Tuesday to Thursday effective 2027-01-14.
     """
     if str(person_row.get('shift', '')).upper() != 'ADMIN':
         return True
@@ -695,11 +1349,21 @@ def is_admin_pm_active(person_row, weekday_int):
     admin_day = str(person_row.get('admin_24h_day', '') or '').strip()
     name = str(person_row.get('name', '')).strip()
 
+    # Date-aware permanent schedule transition for AC McNamara effective 2027-01-14:
+    # Before 2027-01-14 -> Tuesday; on/after 2027-01-14 -> Thursday (preserves any explicit override to another weekday or None)
+    if name.lower() == 'mcnamara' and check_date_str:
+        c_dt_s = str(check_date_str).strip()[:10]
+        if admin_day in ('Tuesday', 'Thursday', '', 'nan', 'NaN'):
+            admin_day = 'Thursday' if c_dt_s >= MCNAMARA_THU_EFFECTIVE_DATE else 'Tuesday'
+
     if not admin_day or admin_day in ['None', 'nan', 'NaN']:
         if name == 'Garver':
             admin_day = 'Wednesday'
         elif name == 'McNamara':
-            admin_day = 'Tuesday'
+            if check_date_str and str(check_date_str).strip()[:10] >= MCNAMARA_THU_EFFECTIVE_DATE:
+                admin_day = 'Thursday'
+            else:
+                admin_day = 'Tuesday'
         else:
             return False
 
@@ -1353,6 +2017,28 @@ def load_core_station_data_cached(station_today_str_key):
             did_housekeeping_write = True
 
         with conn_c.cursor() as c_chk:
+            if station_today_str_key >= MCNAMARA_THU_EFFECTIVE_DATE:
+                c_chk.execute("SELECT COUNT(*) FROM System_Migrations WHERE Migration_Key = 'mcnamara_thu_24h_20270114'")
+                if c_chk.fetchone()[0] == 0:
+                    c_chk.execute(
+                        "UPDATE Personnel SET Admin_24h_Day = 'Thursday' WHERE LOWER(Name) = 'mcnamara' AND (Admin_24h_Day IS NULL OR Admin_24h_Day IN ('', 'None', 'Tuesday'))"
+                    )
+                    c_chk.execute(
+                        "INSERT INTO System_Migrations (Migration_Key, Applied_At) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+                        ('mcnamara_thu_24h_20270114', get_station_timestamp_str())
+                    )
+                    c_chk.execute(
+                        "INSERT INTO Audit_Log (Timestamp_ET, Admin_Name, Action_Type, Target_Date, Details) VALUES (%s, %s, %s, %s, %s)",
+                        (
+                            get_station_timestamp_str(),
+                            "System Auto-Schedule",
+                            "Admin 24h Day Updated",
+                            MCNAMARA_THU_EFFECTIVE_DATE,
+                            "AC McNamara 24-hour Admin shift permanently updated from Tuesday to Thursday (effective 2027-01-14)"
+                        )
+                    )
+                    did_housekeeping_write = True
+
             c_chk.execute("SELECT 1 FROM Position_Log WHERE Target_Date >= %s LIMIT 1", (station_today_str_key,))
             if c_chk.fetchone() is not None:
                 c_chk.execute("DELETE FROM Position_Log WHERE Target_Date >= %s", (station_today_str_key,))
@@ -2893,7 +3579,7 @@ current_weekday = target_date.weekday()
 
 for _, person in personnel_df.iterrows():
     name = person['name']
-    admin_pm_active = is_admin_pm_active(person, current_weekday)
+    admin_pm_active = is_admin_pm_active(person, current_weekday, target_date_str)
 
     if name not in leaves_am and name not in trades_am_off and name not in trades_am_work and name not in ot_am_work:
         all_working_am.append((name, ""))
@@ -3345,7 +4031,7 @@ def simulate_single_date_roster(sim_dt, running_stats):
     s_aw_am, s_aw_pm = [], []
     for _, person in sim_pdf.iterrows():
         name = person['name']
-        admin_pm_active = is_admin_pm_active(person, sim_dt.weekday())
+        admin_pm_active = is_admin_pm_active(person, sim_dt.weekday(), sim_str)
         if name not in s_l_am and name not in s_t_am_off and name not in s_t_am_w and name not in s_o_am:
             s_aw_am.append((name, ""))
         if admin_pm_active:
@@ -3700,7 +4386,7 @@ def compute_date_skyline_headcount(eval_dt, include_admin_cap_at_9=False):
             p_eff_row['shift'] = p_shift
             target_m = admin_presence_map if include_admin_cap_at_9 else core_presence_map
             vec = _ensure_person_vec(target_m, name)
-            upper_bound = 240 if is_admin_pm_active(p_eff_row, wk_idx) else 80
+            upper_bound = 240 if is_admin_pm_active(p_eff_row, wk_idx, d_str) else 80
             for i in range(upper_bound):
                 vec[i] = 1
 
@@ -4085,6 +4771,8 @@ if selected_page == "📋 Daily Roster":
         if str(p_r.get('start_date', '') or '').strip() == target_date_str:
             eff_s_today, _ = get_effective_assignment_on_date(p_r['name'], target_date_str)
             effective_today_notices.append(f"🆕 **New Hire Start Date:** {p_r['name']} ({eff_s_today}-Shift)")
+    if target_date_str == MCNAMARA_THU_EFFECTIVE_DATE:
+        effective_today_notices.append("📅 **Admin 24h Shift Change Effective Today:** McNamara's 24-hour shift permanently moves from Tuesday ➔ Thursday.")
     if effective_today_notices:
         st.info("  \n".join(effective_today_notices))
 
@@ -6076,6 +6764,203 @@ elif selected_page == "✍️ Data Entry" and is_admin:
                             st.success(f"Logged {len(dates_to_log)} shift(s) of leave for {l_name}.{unlock_msg}")
                             time.sleep(0.4)
                             st.rerun()
+
+        with c2:
+            with st.container(border=True):
+                st.markdown("##### 🚀 1-Click Preload: Official 2027 Leave Calendar (368 Entries)")
+                st.markdown(
+                    "- **356** Annual Leave *(includes `2027-01-28` McNamara `1500-0700`, `2027-02-15` Staggs `0700-1500`, `2027-11-25` Moeller, `2028-01-01` Elswick & Payne, `2028-01-02` Hurst; `2027-07-03` Bissett 1 excluded)*  \n"
+                    "- **9** Sick Leave *(Atkins)*  \n"
+                    "- **2** NFPA Physical *(Ross, Eagle)*  \n"
+                    "- **1** Personal Leave *(McKee)*"
+                )
+
+                # Resolve embedded 2027 names live against Supabase Personnel table
+                resolved_2027_rows = []
+                unmatched_2027_names = set()
+                for d_s, raw_nm, l_tp, s_tm, e_tm, hrs_v in RFD_2027_LEAVE_ENTRIES:
+                    dt_obj_l = datetime.datetime.strptime(d_s, "%Y-%m-%d").date()
+                    day_sh_l = ["A", "B", "C"][(dt_obj_l - anchor_date).days % 3]
+                    m_nm, is_ok = resolve_leave_personnel_name(raw_nm, all_personnel_df, day_shift=day_sh_l)
+                    if not is_ok:
+                        unmatched_2027_names.add(raw_nm)
+                    resolved_2027_rows.append((d_s, m_nm, l_tp, s_tm, e_tm, float(hrs_v)))
+
+                if unmatched_2027_names:
+                    st.warning(f"⚠️ Not currently in `Personnel` (will still import as written): **{', '.join(sorted(unmatched_2027_names))}**")
+                else:
+                    st.success("✅ All 32 personnel names matched to your live `Personnel` roster!")
+
+                replace_existing_2027_leave = st.checkbox(
+                    "Replace existing leave entries across 2027-01-01 to 2028-01-02 before importing",
+                    value=False,
+                    key="rep_2027_leave_chk",
+                    help="Leave unchecked to safely append while automatically skipping any overlapping/duplicate entries."
+                )
+
+                if st.button("📥 Import All 368 Official 2027 Leave Entries", type="primary", use_container_width=True, key="btn_import_2027_leave"):
+                    conn = get_db_connection()
+                    try:
+                        c = conn.cursor()
+                        if replace_existing_2027_leave:
+                            c.execute(
+                                "DELETE FROM Leave_Ledger WHERE Target_Date >= '2027-01-01' AND Target_Date <= '2028-01-02'"
+                            )
+                        # Load existing Leave_Ledger rows across the target window once for fast overlap checks
+                        c.execute(
+                            "SELECT Target_Date, Name, Start_Time, End_Time, Total_Hours FROM Leave_Ledger WHERE Target_Date >= '2027-01-01' AND Target_Date <= '2028-01-02'"
+                        )
+                        existing_windows = {}
+                        for ex_dt, ex_nm, ex_st, ex_et, ex_hr in c.fetchall():
+                            k_ex = (str(ex_dt).strip(), clean_display_name(ex_nm).lower())
+                            existing_windows.setdefault(k_ex, []).append(get_shift_slice_bounds(ex_st, ex_et, ex_hr))
+
+                        to_insert_lv = []
+                        skipped_lv = 0
+                        for row_lv in resolved_2027_rows:
+                            r_dt, r_nm, r_tp, r_st, r_et, r_hr = row_lv
+                            k_new = (r_dt, clean_display_name(r_nm).lower())
+                            n_s, n_e = get_shift_slice_bounds(r_st, r_et, r_hr)
+                            if any(max(n_s, ex_s) < min(n_e, ex_e) for ex_s, ex_e in existing_windows.get(k_new, [])):
+                                skipped_lv += 1
+                                continue
+                            to_insert_lv.append(row_lv)
+                            existing_windows.setdefault(k_new, []).append((n_s, n_e))
+
+                        if to_insert_lv:
+                            c.executemany(
+                                "INSERT INTO Leave_Ledger (Target_Date, Name, Leave_Type, Start_Time, End_Time, Total_Hours) VALUES (%s, %s, %s, %s, %s, %s)",
+                                to_insert_lv
+                            )
+                            for r_dt, r_nm, _, r_st, r_et, r_hr in to_insert_lv:
+                                unlock_seats_for_leave(c, r_dt, r_nm, r_st, r_et, r_hr)
+                            mark_past_dates_for_resync(c, [r[0] for r in to_insert_lv])
+
+                        log_audit_event(
+                            c,
+                            "Bulk Leave Imported",
+                            "2027-01-01 to 2028-01-02",
+                            f"Imported {len(to_insert_lv)} official 2027/Jan-2028 leave entries ({skipped_lv} overlapping/duplicates skipped)"
+                        )
+                        conn.commit()
+                    finally:
+                        conn.close()
+                    st.success(f"✅ Imported **{len(to_insert_lv)}** leave entries! ({skipped_lv} duplicates/overlaps skipped)")
+                    time.sleep(0.6)
+                    st.rerun()
+
+                with st.expander("👀 Preview Mapped 2027 Leave Entries (368 Rows)"):
+                    prev_2027_lv_df = pd.DataFrame(
+                        resolved_2027_rows,
+                        columns=["Target_Date", "Name", "Leave_Type", "Start_Time", "End_Time", "Total_Hours"]
+                    )
+                    st.dataframe(prev_2027_lv_df, use_container_width=True, hide_index=True, height=320)
+
+        st.divider()
+        st.markdown("#### 📥 Upload Any Annual Leave Calendar Workbook (`.xlsx`)")
+        st.caption("Upload a monthly RFD Leave Calendar workbook (like `RFD 2027 Leave CalendarOFFICIAL.xlsx` or future 2028+ calendars) or a flat Excel table. Review or edit any parsed entry below before committing.")
+
+        up_leave_file = st.file_uploader("Upload Leave Calendar Excel File", type=["xlsx"], key="bulk_leave_xlsx_up")
+        if up_leave_file is not None:
+            try:
+                parsed_lv_rows, skipped_lv_notes = parse_leave_calendar_workbook(up_leave_file, all_personnel_df)
+                if not parsed_lv_rows:
+                    st.warning("No leave entries were detected in this workbook.")
+                else:
+                    st.success(f"Detected **{len(parsed_lv_rows)}** leave entries ({len(skipped_lv_notes)} non-leave calendar notes automatically ignored).")
+                    lv_edit_df = pd.DataFrame(parsed_lv_rows)
+                    all_leave_type_opts = sorted([
+                        "Annual Leave", "Sick Leave", "Paternity Leave", "Union Leave", "Bereavement Leave",
+                        "Medical Leave", "Military Leave", "Jury Duty", "NFPA Physical",
+                        "Personal Leave", "Disability Leave", "Training"
+                    ])
+                    edited_lv_import = st.data_editor(
+                        lv_edit_df,
+                        use_container_width=True,
+                        hide_index=True,
+                        height=340,
+                        key="bulk_leave_editor",
+                        column_config={
+                            "Import": st.column_config.CheckboxColumn("Import", default=True),
+                            "Leave_Type": st.column_config.SelectboxColumn("Leave Type", options=all_leave_type_opts, required=True),
+                            "Total_Hours": st.column_config.NumberColumn("Hours", min_value=0.5, max_value=24.0, step=0.5),
+                        },
+                        disabled=["Shift", "Calendar_Text", "Notes"]
+                    )
+
+                    if skipped_lv_notes:
+                        with st.expander(f"ℹ️ Ignored Non-Leave Calendar Notes ({len(skipped_lv_notes)})"):
+                            st.dataframe(pd.DataFrame(skipped_lv_notes, columns=["Date", "Ignored Text"]), use_container_width=True, hide_index=True)
+
+                    selected_lv_df = edited_lv_import[edited_lv_import["Import"] == True].copy()
+                    up_lv_replace = st.checkbox(
+                        "Replace existing leave entries across this file's date range before importing",
+                        value=False,
+                        key="up_lv_replace_chk"
+                    )
+                    if st.button(f"📥 Commit {len(selected_lv_df)} Selected Leave Entries to Calendar", type="primary", use_container_width=True, key="btn_commit_up_leave"):
+                        if selected_lv_df.empty:
+                            st.warning("No rows are checked for import.")
+                        else:
+                            min_dt_up = str(selected_lv_df["Target_Date"].min()).strip()
+                            max_dt_up = str(selected_lv_df["Target_Date"].max()).strip()
+                            conn = get_db_connection()
+                            try:
+                                c = conn.cursor()
+                                if up_lv_replace:
+                                    c.execute(
+                                        "DELETE FROM Leave_Ledger WHERE Target_Date >= %s AND Target_Date <= %s",
+                                        (min_dt_up, max_dt_up)
+                                    )
+                                c.execute(
+                                    "SELECT Target_Date, Name, Start_Time, End_Time, Total_Hours FROM Leave_Ledger WHERE Target_Date >= %s AND Target_Date <= %s",
+                                    (min_dt_up, max_dt_up)
+                                )
+                                ex_wins = {}
+                                for ex_dt, ex_nm, ex_st, ex_et, ex_hr in c.fetchall():
+                                    k_ex = (str(ex_dt).strip(), clean_display_name(ex_nm).lower())
+                                    ex_wins.setdefault(k_ex, []).append(get_shift_slice_bounds(ex_st, ex_et, ex_hr))
+
+                                ins_up_lv = []
+                                sk_up_lv = 0
+                                for _, r_u in selected_lv_df.iterrows():
+                                    r_dt = str(r_u["Target_Date"]).strip()
+                                    r_nm = str(r_u["Name"]).strip()
+                                    r_tp = str(r_u["Leave_Type"]).strip()
+                                    r_st = _norm_leave_hhmm(r_u["Start_Time"])
+                                    r_et = _norm_leave_hhmm(r_u["End_Time"])
+                                    r_hr = float(r_u["Total_Hours"])
+                                    k_n = (r_dt, clean_display_name(r_nm).lower())
+                                    n_s, n_e = get_shift_slice_bounds(r_st, r_et, r_hr)
+                                    if any(max(n_s, ex_s) < min(n_e, ex_e) for ex_s, ex_e in ex_wins.get(k_n, [])):
+                                        sk_up_lv += 1
+                                        continue
+                                    ins_up_lv.append((r_dt, r_nm, r_tp, r_st, r_et, r_hr))
+                                    ex_wins.setdefault(k_n, []).append((n_s, n_e))
+
+                                if ins_up_lv:
+                                    c.executemany(
+                                        "INSERT INTO Leave_Ledger (Target_Date, Name, Leave_Type, Start_Time, End_Time, Total_Hours) VALUES (%s, %s, %s, %s, %s, %s)",
+                                        ins_up_lv
+                                    )
+                                    for r_dt, r_nm, _, r_st, r_et, r_hr in ins_up_lv:
+                                        unlock_seats_for_leave(c, r_dt, r_nm, r_st, r_et, r_hr)
+                                    mark_past_dates_for_resync(c, [r[0] for r in ins_up_lv])
+
+                                log_audit_event(
+                                    c,
+                                    "Bulk Leave Imported",
+                                    f"{min_dt_up} to {max_dt_up}",
+                                    f"Imported {len(ins_up_lv)} leave entries from '{up_leave_file.name}' ({sk_up_lv} overlapping/duplicates skipped)"
+                                )
+                                conn.commit()
+                            finally:
+                                conn.close()
+                            st.success(f"✅ Imported **{len(ins_up_lv)}** leave entries from `{up_leave_file.name}`! ({sk_up_lv} duplicates/overlaps skipped)")
+                            time.sleep(0.6)
+                            st.rerun()
+            except Exception as lv_up_err:
+                st.error(f"Could not parse Leave Calendar workbook: {lv_up_err}")
 
     # ----------------------------------------
     # TAB 2: ENTER OVERTIME
