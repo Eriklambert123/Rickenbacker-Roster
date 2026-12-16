@@ -615,6 +615,9 @@ LEAVE_NAME_ALIASES = {
     "moller": "moeller",
     "oneil": "payne",
     "oneal": "payne",
+    "bissett": "bisset ii",
+    "bisset": "bisset ii",
+    "bissett ii": "bisset ii",
 }
 
 
@@ -631,7 +634,7 @@ def _norm_leave_hhmm(tok):
 
 def resolve_leave_personnel_name(raw_name, personnel_df_local, day_shift=None):
     """
-    Maps a calendar shorthand name (e.g., 'Roach, M', 'P. Roach', 'Moller', 'Mcnamara')
+    Maps a calendar shorthand name (e.g., 'Roach, M', 'P. Roach', 'Moller', 'Bissett', 'Mcnamara')
     to the exact `Personnel.Name` stored in Supabase. Returns `(matched_name, is_exact_match)`.
     """
     clean = re.sub(r"\s+", " ", str(raw_name or "")).strip()
@@ -655,9 +658,10 @@ def resolve_leave_personnel_name(raw_name, personnel_df_local, day_shift=None):
         if dbn.lower() == low:
             return dbn, True
 
-    # 2. Punctuation-stripped match
+    # 2. Punctuation-stripped match (including alias normalization)
     for dbn, _ in rows_info:
-        if re.sub(r"[.,']", "", dbn.lower()).strip() == low_np:
+        d_np = re.sub(r"[.,']", "", dbn.lower()).strip()
+        if d_np == low_np or LEAVE_NAME_ALIASES.get(d_np, d_np) == low_np:
             return dbn, True
 
     # 3. Special disambiguation for Matthew Roach (B-Shift) vs Paul Roach (A-Shift)
@@ -675,10 +679,16 @@ def resolve_leave_personnel_name(raw_name, personnel_df_local, day_shift=None):
             if want_p and (any(t in ("p", "paul") for t in d_toks) or dbsh == "A"):
                 return dbn, True
 
-    # 4. Last-name token match
+    # 4. Last-name token match (ignoring generational suffixes like II / III / Jr / Sr)
+    suffix_tokens = {"jr", "sr", "ii", "iii", "iv"}
+    low_base_toks = [t for t in low_np.split() if t not in suffix_tokens]
+    low_base = low_base_toks[-1] if low_base_toks else low_np
+
     for dbn, _ in rows_info:
         d_np = re.sub(r"[.,']", "", dbn.lower()).strip()
-        if d_np == low_np or (low_np and d_np.split()[-1] == low_np):
+        d_base_toks = [t for t in d_np.split() if t not in suffix_tokens]
+        d_base = d_base_toks[-1] if d_base_toks else d_np
+        if d_np == low_np or (low_np and d_np.split()[-1] == low_np) or (low_base and d_base == low_base):
             return dbn, True
 
     return clean, False
@@ -922,10 +932,10 @@ RFD_2027_LEAVE_ENTRIES = [
     ('2027-02-16', 'Proffitt', 'Annual Leave', '0700', '0700', 24.0),
     ('2027-02-17', 'Lambert', 'Annual Leave', '0700', '0700', 24.0),
     ('2027-02-17', 'Martin', 'Annual Leave', '1700', '0700', 14.0),
-    ('2027-02-18', 'Bissett', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-02-18', 'Bisset II', 'Annual Leave', '0700', '0700', 24.0),
     ('2027-02-19', 'Proffitt', 'Annual Leave', '0700', '1500', 8.0),
     ('2027-02-20', 'Lambert', 'Annual Leave', '0700', '0700', 24.0),
-    ('2027-02-21', 'Bissett', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-02-21', 'Bisset II', 'Annual Leave', '0700', '0700', 24.0),
     ('2027-02-21', 'Finch', 'Annual Leave', '0700', '0700', 24.0),
     ('2027-02-23', 'Mefford', 'Annual Leave', '0700', '0700', 24.0),
     ('2027-02-27', 'Finch', 'Annual Leave', '0700', '0700', 24.0),
@@ -952,19 +962,19 @@ RFD_2027_LEAVE_ENTRIES = [
     ('2027-03-25', 'Garver', 'Annual Leave', '0700', '0700', 24.0),
     ('2027-03-25', 'McNamara', 'Annual Leave', '0700', '0700', 24.0),
     ('2027-03-25', 'Mefford', 'Annual Leave', '0700', '0700', 24.0),
-    ('2027-03-26', 'Bissett', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-03-26', 'Bisset II', 'Annual Leave', '0700', '0700', 24.0),
     ('2027-03-26', 'Garver', 'Annual Leave', '0700', '0700', 24.0),
     ('2027-03-26', 'Hurst', 'Annual Leave', '0700', '0700', 24.0),
     ('2027-03-27', 'Blom', 'Annual Leave', '0700', '0700', 24.0),
     ('2027-03-27', 'McJunkin', 'Annual Leave', '0700', '0700', 24.0),
     ('2027-03-28', 'Payne', 'Annual Leave', '0700', '0700', 24.0),
     ('2027-03-28', 'Roach M', 'Annual Leave', '0700', '0700', 24.0),
-    ('2027-03-29', 'Bissett', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-03-29', 'Bisset II', 'Annual Leave', '0700', '0700', 24.0),
     ('2027-03-29', 'Hurst', 'Annual Leave', '0700', '0700', 24.0),
     ('2027-03-30', 'McJunkin', 'Annual Leave', '0700', '0700', 24.0),
-    ('2027-04-01', 'Bissett', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-04-01', 'Bisset II', 'Annual Leave', '0700', '0700', 24.0),
     ('2027-04-01', 'Hurst', 'Annual Leave', '0700', '0700', 24.0),
-    ('2027-04-04', 'Bissett', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-04-04', 'Bisset II', 'Annual Leave', '0700', '0700', 24.0),
     ('2027-04-04', 'Finch', 'Annual Leave', '0700', '0700', 24.0),
     ('2027-04-10', 'Finch', 'Annual Leave', '0700', '0700', 24.0),
     ('2027-04-11', 'Riley', 'Annual Leave', '0700', '0700', 24.0),
@@ -993,12 +1003,12 @@ RFD_2027_LEAVE_ENTRIES = [
     ('2027-05-16', 'Finch', 'Annual Leave', '0700', '0700', 24.0),
     ('2027-05-17', 'Blom', 'Annual Leave', '0700', '0700', 24.0),
     ('2027-05-18', 'Lambert', 'Annual Leave', '0700', '0700', 24.0),
-    ('2027-05-19', 'Bissett', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-05-19', 'Bisset II', 'Annual Leave', '0700', '0700', 24.0),
     ('2027-05-19', 'Finch', 'Annual Leave', '0700', '0700', 24.0),
     ('2027-05-21', 'Downing', 'Annual Leave', '0700', '0700', 24.0),
     ('2027-05-21', 'Martin', 'Annual Leave', '0700', '1500', 8.0),
     ('2027-05-21', 'Mefford', 'Annual Leave', '1500', '2300', 8.0),
-    ('2027-05-22', 'Bissett', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-05-22', 'Bisset II', 'Annual Leave', '0700', '0700', 24.0),
     ('2027-05-22', 'Finch', 'Annual Leave', '0700', '0700', 24.0),
     ('2027-05-23', 'Proffitt', 'Annual Leave', '0700', '0700', 24.0),
     ('2027-05-24', 'Payne', 'Annual Leave', '0700', '0700', 24.0),
@@ -1138,7 +1148,7 @@ RFD_2027_LEAVE_ENTRIES = [
     ('2027-08-28', 'Elswick', 'Annual Leave', '0700', '0700', 24.0),
     ('2027-08-28', 'Rickord', 'Annual Leave', '0700', '0700', 24.0),
     ('2027-09-03', 'Schaefer', 'Annual Leave', '0700', '0700', 24.0),
-    ('2027-09-04', 'Bissett', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-09-04', 'Bisset II', 'Annual Leave', '0700', '0700', 24.0),
     ('2027-09-04', 'Eagle', 'Annual Leave', '0700', '0700', 24.0),
     ('2027-09-05', 'McJunkin', 'Annual Leave', '0700', '0700', 24.0),
     ('2027-09-05', 'Proffitt', 'Annual Leave', '0700', '0700', 24.0),
@@ -1221,9 +1231,9 @@ RFD_2027_LEAVE_ENTRIES = [
     ('2027-11-28', 'Moeller', 'Annual Leave', '0700', '0700', 24.0),
     ('2027-11-28', 'Riley', 'Annual Leave', '0700', '0700', 24.0),
     ('2027-11-30', 'Guilliams', 'Annual Leave', '0700', '0700', 24.0),
-    ('2027-12-03', 'Bissett', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-12-03', 'Bisset II', 'Annual Leave', '0700', '0700', 24.0),
     ('2027-12-05', 'Downing', 'Annual Leave', '0700', '0700', 24.0),
-    ('2027-12-06', 'Bissett', 'Annual Leave', '0700', '0700', 24.0),
+    ('2027-12-06', 'Bisset II', 'Annual Leave', '0700', '0700', 24.0),
     ('2027-12-17', 'Buzzard', 'Annual Leave', '0700', '0700', 24.0),
     ('2027-12-19', 'Napier', 'Annual Leave', '0700', '0700', 24.0),
     ('2027-12-20', 'Schaefer', 'Annual Leave', '0700', '0700', 24.0),
@@ -1423,9 +1433,11 @@ def match_cert_record(db_name, db_shift, records):
             f"{last_np} {first_np}",
             f"{last_np} {f_init}",
         }
-        # Handle O'Neal / O'Neil Payne variations
+        # Handle O'Neal / O'Neil Payne & Bisset II / Bissett variations
         if last_np == "payne":
             candidates.update({"oneil payne", "oneal payne", "o payne", "payne"})
+        if last_np == "bissett":
+            candidates.update({"bisset", "bisset ii", "bissett ii", "robert bisset", "robert bisset ii", "robert bissett ii"})
 
         if clean_no_punct in candidates or last_np in clean_no_punct.split():
             return r
