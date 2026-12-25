@@ -4981,7 +4981,7 @@ if selected_page == "📋 Daily Roster":
     <html><head><style>
         * {{ box-sizing: border-box; }}
         @media print {{
-            @page {{ size: landscape; margin: 0.28in 0.32in; }}
+            @page {{ size: letter landscape; margin: 0.26in 0.32in; }}
             html, body {{
                 background: #fff !important;
                 margin: 0 !important;
@@ -4991,7 +4991,7 @@ if selected_page == "📋 Daily Roster":
             }}
             .roster-page {{
                 width: 100% !important;
-                min-height: 7.72in !important;
+                min-height: 7.62in !important;
                 margin: 0 !important;
                 padding: 0 !important;
                 box-shadow: none !important;
@@ -5007,14 +5007,14 @@ if selected_page == "📋 Daily Roster":
         }}
         .roster-page {{
             width: 10.36in;
-            min-height: 7.72in;
+            min-height: 7.62in;
             margin: 0 auto;
             padding: 14px;
             background: #fff;
             box-shadow: 0 2px 12px rgba(0, 0, 0, 0.14);
             display: flex;
             flex-direction: column;
-            gap: 11px;
+            gap: 9px;
         }}
         h2 {{
             text-align: center;
@@ -5118,6 +5118,24 @@ if selected_page == "📋 Daily Roster":
         li:last-child {{
             margin-bottom: 0;
         }}
+        .print-footer {{
+            text-align: right;
+            margin-top: -2px;
+            flex: 0 0 auto;
+            page-break-inside: avoid;
+        }}
+        .print-footer-date {{
+            display: inline-block;
+            white-space: nowrap;
+            font-size: 14.5px;
+            font-weight: 800;
+            letter-spacing: 0.3px;
+            color: #000;
+            background: #e2e5e9;
+            border: 1.5px solid #000;
+            padding: 3px 10px;
+            border-radius: 4px;
+        }}
     </style>
     <script>
         function fitAndPrint() {{
@@ -5127,7 +5145,7 @@ if selected_page == "📋 Daily Roster":
                 var savedMinH = page.style.minHeight;
                 page.style.minHeight = 'auto';
                 var naturalHeight = page.scrollHeight;
-                var maxSinglePagePx = 746; // ~7.77in at 96dpi (fits US Letter landscape with 0.28in margins)
+                var maxSinglePagePx = 738; // ~7.69in at 96dpi (fits US Letter landscape with 0.26in margins + bottom-right date footer)
                 if (naturalHeight > maxSinglePagePx) {{
                     var scaleFactor = Math.max(0.72, maxSinglePagePx / naturalHeight);
                     document.body.style.zoom = scaleFactor;
@@ -5158,6 +5176,9 @@ if selected_page == "📋 Daily Roster":
                 <div class="details"><h3>🧹 Station Details</h3><ul>{station_details_html}</ul></div>
                 <div class="details events-col"><h3>📆 Events & Training</h3><ul>{events_html}</ul></div>
                 {print_notes_block_html}
+            </div>
+            <div class="print-footer">
+                <span class="print-footer-date">{day_of_week_upper}, {target_date_str} ({selected_shift})</span>
             </div>
         </div>
     </body></html>
