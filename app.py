@@ -1,4 +1,4 @@
-# Rickenbacker Fire Department Management (v23 - Multi-Day Events & RSD Event Types)
+# Rickenbacker Fire Department Management (v24 - Roster Editor Role)
 import streamlit as st
 import psycopg2
 from psycopg2 import pool as pg_pool
@@ -2228,10 +2228,11 @@ now_epoch = time.time()
 lockout_remaining = int(round(st.session_state.pin_lockout_until - now_epoch))
 
 if st.session_state.auth_admin_name:
-    is_admin = True
     current_admin_name = st.session_state.auth_admin_name
     current_admin_role = st.session_state.auth_admin_role
     is_full_admin = (current_admin_role == "Full Admin")
+    is_admin = current_admin_role in ("Full Admin", "Shift Officer")
+    can_edit_roster = current_admin_role in ("Full Admin", "Shift Officer", "Roster Editor")
     st.sidebar.success(f"✅ **{current_admin_name}**\n*({current_admin_role})*")
     if st.sidebar.button("🚪 Log Out", use_container_width=True, key="sidebar_logout_btn"):
         st.session_state.auth_admin_name = None
@@ -2241,6 +2242,7 @@ if st.session_state.auth_admin_name:
 else:
     is_admin = False
     is_full_admin = False
+    can_edit_roster = False
     current_admin_name = "Read-Only"
     current_admin_role = "Viewer"
 
@@ -2250,7 +2252,7 @@ else:
     else:
         with st.sidebar.form("sidebar_pin_login_form", clear_on_submit=True):
             entered_pin = st.text_input("Enter Individual PIN / Password", type="password")
-            login_submitted = st.form_submit_button("🔓 Unlock Admin", use_container_width=True)
+            login_submitted = st.form_submit_button("🔓 Unlock Access", use_container_width=True)
 
         if login_submitted:
             clean_pin = entered_pin.strip()
@@ -4916,16 +4918,19 @@ if roster_generation_error:
                 cols = st.columns([4, 1])
                 per_disp = format_override_period_badge(ov.get('period', 'FULL'))
                 cols[0].markdown(f"**{ov['name']}** ➡️ {ov['seat']} *({per_disp})*")
-                if cols[1].button("🗑 Delete to Unblock", key=f"err_del_ov_{ov['id']}", use_container_width=True, type="primary"):
-                    conn = get_db_connection()
-                    try:
-                        c = conn.cursor()
-                        c.execute("DELETE FROM Manual_Overrides WHERE id = %s", (ov['id'],))
-                        log_audit_event(c, "Seat Lock Removed", target_date_str, f"Unblocked conflict: Removed lock {ov['name']} -> {ov['seat']} ({per_disp})")
-                        conn.commit()
-                    finally:
-                        conn.close()
-                    st.rerun()
+                if can_edit_roster:
+                    if cols[1].button("🗑 Delete to Unblock", key=f"err_del_ov_{ov['id']}", use_container_width=True, type="primary"):
+                        conn = get_db_connection()
+                        try:
+                            c = conn.cursor()
+                            c.execute("DELETE FROM Manual_Overrides WHERE id = %s", (ov['id'],))
+                            log_audit_event(c, "Seat Lock Removed", target_date_str, f"Unblocked conflict: Removed lock {ov['name']} -> {ov['seat']} ({per_disp})")
+                            conn.commit()
+                        finally:
+                            conn.close()
+                        st.rerun()
+                else:
+                    cols[1].caption("🔒 Unlock Access to edit")
     st.stop()
 
 
@@ -5267,7 +5272,7 @@ if selected_page == "📋 Daily Roster":
                     st.markdown(disp_text)
                     continue
 
-                if is_admin:
+                if can_edit_roster:
                     c1, c2 = st.columns([7, 2])
                     c1.markdown(disp_text)
                     pop_icon = " 🔒 " if is_locked else " ⚙️ "
@@ -5418,7 +5423,7 @@ if selected_page == "📋 Daily Roster":
                 else:
                     st.markdown(disp_text)
 
-            if rig_name == "ARO" and is_admin:
+            if rig_name == "ARO" and can_edit_roster:
                 st.markdown("<hr style='margin: 0.5em 0;'>", unsafe_allow_html=True)
                 with st.popover("🎲 Draw Watches", use_container_width=True):
                     with st.form(f"aro_draw_form_{target_date_str}"):
@@ -5532,7 +5537,7 @@ if selected_page == "📋 Daily Roster":
     with notes_col:
         with st.container(border=True):
             st.subheader("📌 Daily Shift Notes / Pass-On")
-            if is_admin:
+            if can_edit_roster:
                 with st.form(f"daily_notes_form_{target_date_str}"):
                     note_input = st.text_area(
                         "Shift Notes (printed neatly on the Daily Roster)",
@@ -5595,7 +5600,7 @@ if selected_page == "📋 Daily Roster":
                 else:
                     st.info("No shift notes posted for this date.")
 
-    if is_admin:
+    if can_edit_roster:
         st.divider()
         st.markdown("### 🛠️ Shift Adjustments & Seat Locks")
         if target_date < station_today:
@@ -5682,95 +5687,97 @@ if selected_page == "📋 Daily Roster":
             time.sleep(0.4)
             st.rerun()
 
-        st.markdown("<br>", unsafe_allow_html=True)
-        st.markdown("##### ⚠️ Seat Eligibility & Restrictions")
-        st.caption("Select any firefighter to customize which seat assignments they are eligible for (including ARO, Officer seats, Structural Drivers, Backseats, Crash Trucks, and Tanker). **Checked = Eligible, Unchecked = Ineligible.**")
+        if is_admin:
+            st.markdown("<br>", unsafe_allow_html=True)
+            st.markdown("##### ⚠️ Seat Eligibility & Restrictions")
+            st.caption("Select any firefighter to customize which seat assignments they are eligible for (including ARO, Officer seats, Structural Drivers, Backseats, Crash Trucks, and Tanker). **Checked = Eligible, Unchecked = Ineligible.**")
 
-        @_ui_fragment
-        def _render_seat_eligibility_selector():
-            rest_candidates = on_duty_dropdown_list + [n for n in all_names if n not in on_duty_dropdown_list]
-            r_person = st.selectbox("Select Firefighter", rest_candidates, key="rest_p_sel")
-            curr_p_blocked = get_person_blocked_seats(r_person)
-            curr_p_note = str(personnel_info.get(r_person, {}).get('Restriction_Note', '') or '').strip()
+            @_ui_fragment
+            def _render_seat_eligibility_selector():
+                rest_candidates = on_duty_dropdown_list + [n for n in all_names if n not in on_duty_dropdown_list]
+                r_person = st.selectbox("Select Firefighter", rest_candidates, key="rest_p_sel")
+                curr_p_blocked = get_person_blocked_seats(r_person)
+                curr_p_note = str(personnel_info.get(r_person, {}).get('Restriction_Note', '') or '').strip()
 
-            with st.form(f"quick_seat_restriction_form_{r_person}", clear_on_submit=False):
-                new_blocked_set = render_seat_eligibility_checkboxes(f"qr_elig_{r_person}", curr_p_blocked)
-                r_note = st.text_input(
-                    "Reason / Supervisor Note (Optional)",
-                    value=curr_p_note,
-                    placeholder="e.g., New hire — backseat only until signed off, or remedial driver training",
-                    key=f"rest_note_in_{r_person}"
-                )
-                if st.form_submit_button("💾 Save Seat Eligibility", type="primary", use_container_width=True):
-                    encoded_rest = encode_blocked_seats(new_blocked_set)
-                    summary_rest = format_restriction_summary(encoded_rest)
-                    clean_note = r_note.strip() if encoded_rest != "None" else ""
-                    conn = get_db_connection()
-                    try:
-                        c = conn.cursor()
-                        r_p_rows = all_personnel_df[all_personnel_df['name'] == r_person]
-                        if not r_p_rows.empty and 'id' in r_p_rows.columns:
-                            c.execute(
-                                "UPDATE Personnel SET Seat_Restriction = %s, Restriction_Note = %s WHERE id = %s",
-                                (encoded_rest, clean_note, int(r_p_rows.iloc[0]['id']))
+                with st.form(f"quick_seat_restriction_form_{r_person}", clear_on_submit=False):
+                    new_blocked_set = render_seat_eligibility_checkboxes(f"qr_elig_{r_person}", curr_p_blocked)
+                    r_note = st.text_input(
+                        "Reason / Supervisor Note (Optional)",
+                        value=curr_p_note,
+                        placeholder="e.g., New hire — backseat only until signed off, or remedial driver training",
+                        key=f"rest_note_in_{r_person}"
+                    )
+                    if st.form_submit_button("💾 Save Seat Eligibility", type="primary", use_container_width=True):
+                        encoded_rest = encode_blocked_seats(new_blocked_set)
+                        summary_rest = format_restriction_summary(encoded_rest)
+                        clean_note = r_note.strip() if encoded_rest != "None" else ""
+                        conn = get_db_connection()
+                        try:
+                            c = conn.cursor()
+                            r_p_rows = all_personnel_df[all_personnel_df['name'] == r_person]
+                            if not r_p_rows.empty and 'id' in r_p_rows.columns:
+                                c.execute(
+                                    "UPDATE Personnel SET Seat_Restriction = %s, Restriction_Note = %s WHERE id = %s",
+                                    (encoded_rest, clean_note, int(r_p_rows.iloc[0]['id']))
+                                )
+                            else:
+                                c.execute(
+                                    "UPDATE Personnel SET Seat_Restriction = %s, Restriction_Note = %s WHERE Name = %s",
+                                    (encoded_rest, clean_note, r_person)
+                                )
+                            action_lbl = "Seat Restriction Cleared" if encoded_rest == "None" else "Seat Eligibility Updated"
+                            log_audit_event(
+                                c,
+                                action_lbl,
+                                target_date_str,
+                                f"{r_person}: {summary_rest}" + (f" (Note: {clean_note})" if clean_note else "")
                             )
-                        else:
-                            c.execute(
-                                "UPDATE Personnel SET Seat_Restriction = %s, Restriction_Note = %s WHERE Name = %s",
-                                (encoded_rest, clean_note, r_person)
+                            conn.commit()
+                        finally:
+                            conn.close()
+                        st.success(f"Updated seat eligibility for {r_person}!")
+                        time.sleep(0.5)
+                        trigger_full_rerun()
+
+            rest_col1, rest_col2 = st.columns([1.2, 1])
+            with rest_col1:
+                _render_seat_eligibility_selector()
+
+            with rest_col2:
+                restricted_df = all_personnel_df[all_personnel_df['seat_restriction'].apply(lambda v: len(parse_blocked_seats(v)) > 0)].sort_values(by=['shift', 'seniority'])
+                if restricted_df.empty:
+                    st.info("No personnel currently have active seat restrictions — everyone is eligible for all seats.")
+                else:
+                    for _, rp in restricted_df.iterrows():
+                        with st.container(border=True):
+                            rc1, rc2 = st.columns([4, 1.35])
+                            on_duty_tag = " 🟢 *(On-Duty Today)*" if rp['name'] in on_duty_dropdown_list else f" *({rp['shift']}-Shift)*"
+                            note_line = f"  \n📝 *{rp['restriction_note']}*" if str(rp.get('restriction_note', '') or '').strip() else ""
+                            rest_disp = format_restriction_summary(rp['seat_restriction'])
+                            rc1.markdown(
+                                f"⚠️ **{rp['name']}**{on_duty_tag}  \n"
+                                f"`{rest_disp}`{note_line}"
                             )
-                        action_lbl = "Seat Restriction Cleared" if encoded_rest == "None" else "Seat Eligibility Updated"
-                        log_audit_event(
-                            c,
-                            action_lbl,
-                            target_date_str,
-                            f"{r_person}: {summary_rest}" + (f" (Note: {clean_note})" if clean_note else "")
-                        )
-                        conn.commit()
-                    finally:
-                        conn.close()
-                    st.success(f"Updated seat eligibility for {r_person}!")
-                    time.sleep(0.5)
-                    trigger_full_rerun()
+                            if rc2.button("✅ All Eligible", key=f"clr_rest_{rp.get('id', rp['name'])}", use_container_width=True, help="Check all seats and restore to normal rotation"):
+                                conn = get_db_connection()
+                                try:
+                                    c = conn.cursor()
+                                    if 'id' in rp and pd.notna(rp['id']):
+                                        c.execute(
+                                            "UPDATE Personnel SET Seat_Restriction = 'None', Restriction_Note = '' WHERE id = %s",
+                                            (int(rp['id']),)
+                                        )
+                                    else:
+                                        c.execute(
+                                            "UPDATE Personnel SET Seat_Restriction = 'None', Restriction_Note = '' WHERE Name = %s",
+                                            (rp['name'],)
+                                        )
+                                    log_audit_event(c, "Seat Restriction Cleared", target_date_str, f"Restored {rp['name']} to all seats eligible")
+                                    conn.commit()
+                                finally:
+                                    conn.close()
+                                st.rerun()
 
-        rest_col1, rest_col2 = st.columns([1.2, 1])
-        with rest_col1:
-            _render_seat_eligibility_selector()
-
-        with rest_col2:
-            restricted_df = all_personnel_df[all_personnel_df['seat_restriction'].apply(lambda v: len(parse_blocked_seats(v)) > 0)].sort_values(by=['shift', 'seniority'])
-            if restricted_df.empty:
-                st.info("No personnel currently have active seat restrictions — everyone is eligible for all seats.")
-            else:
-                for _, rp in restricted_df.iterrows():
-                    with st.container(border=True):
-                        rc1, rc2 = st.columns([4, 1.35])
-                        on_duty_tag = " 🟢 *(On-Duty Today)*" if rp['name'] in on_duty_dropdown_list else f" *({rp['shift']}-Shift)*"
-                        note_line = f"  \n📝 *{rp['restriction_note']}*" if str(rp.get('restriction_note', '') or '').strip() else ""
-                        rest_disp = format_restriction_summary(rp['seat_restriction'])
-                        rc1.markdown(
-                            f"⚠️ **{rp['name']}**{on_duty_tag}  \n"
-                            f"`{rest_disp}`{note_line}"
-                        )
-                        if rc2.button("✅ All Eligible", key=f"clr_rest_{rp.get('id', rp['name'])}", use_container_width=True, help="Check all seats and restore to normal rotation"):
-                            conn = get_db_connection()
-                            try:
-                                c = conn.cursor()
-                                if 'id' in rp and pd.notna(rp['id']):
-                                    c.execute(
-                                        "UPDATE Personnel SET Seat_Restriction = 'None', Restriction_Note = '' WHERE id = %s",
-                                        (int(rp['id']),)
-                                    )
-                                else:
-                                    c.execute(
-                                        "UPDATE Personnel SET Seat_Restriction = 'None', Restriction_Note = '' WHERE Name = %s",
-                                        (rp['name'],)
-                                    )
-                                log_audit_event(c, "Seat Restriction Cleared", target_date_str, f"Restored {rp['name']} to all seats eligible")
-                                conn.commit()
-                            finally:
-                                conn.close()
-                            st.rerun()
 
         st.divider()
         st.markdown("<br>", unsafe_allow_html=True)
@@ -5896,7 +5903,10 @@ elif selected_page == "⏱️ Overtime Roster":
     grid_height = (len(df_ot) * 35) + 40
 
     if not is_admin:
-        st.markdown("*(Read-Only View. Enter Admin PIN to process callouts.)*")
+        if can_edit_roster:
+            st.markdown("*(Read-Only View — `Roster Editor` access is limited to Daily Roster positions and shift notes.)*")
+        else:
+            st.markdown("*(Read-Only View. Enter Officer/Admin PIN to process callouts.)*")
         st.dataframe(df_ot[['Seniority', 'Name', 'Shift', 'Current_hours', 'Contact']], use_container_width=True, hide_index=True, height=grid_height)
     else:
         st.markdown("### Process New Callout")
@@ -8458,7 +8468,7 @@ elif selected_page == "🛡️ Audit & Admin PINs" and is_admin:
     with audit_tabs[1]:
         if not is_full_admin:
             st.markdown("#### 🔒 Update My PIN / Password")
-            st.info(f"You are logged in as **{current_admin_name}** (`Shift Officer`). You can update your personal PIN/Password below. Creating or managing other admin accounts requires a `Full Admin` account.")
+            st.info(f"You are logged in as **{current_admin_name}** (`{current_admin_role}`). You can update your personal PIN/Password below. Creating or managing other admin accounts requires a `Full Admin` account.")
 
             with st.form("self_change_pin_form", clear_on_submit=True):
                 new_self_pin = st.text_input("New PIN or Password", type="password")
@@ -8491,7 +8501,7 @@ elif selected_page == "🛡️ Audit & Admin PINs" and is_admin:
                             st.rerun()
         else:
             st.markdown("#### 🔑 Configured Admin Accounts (`Admin_Users`)")
-            st.caption("Issue individual PINs or passwords to Chief Officers, Captains, Lieutenants, and Acting Officers across all 3 shifts. All PINs are stored as salted PBKDF2-SHA256 hashes (never plaintext).")
+            st.caption("Issue individual PINs or passwords to Chief Officers, Captains, Lieutenants, Acting Officers, and Roster Editors (practicing Station Captains) across all 3 shifts. All PINs are stored as salted PBKDF2-SHA256 hashes (never plaintext).")
 
             disp_admins = admin_users_df[['admin_name', 'role', 'active', 'pin_code', 'created_at']].copy() if not admin_users_df.empty else pd.DataFrame(columns=['admin_name', 'role', 'active', 'pin_code', 'created_at'])
             if not disp_admins.empty:
@@ -8521,8 +8531,8 @@ elif selected_page == "🛡️ Audit & Admin PINs" and is_admin:
                     new_pin_code = st.text_input("Assign Individual PIN or Password", type="password", placeholder="4+ digit PIN or password")
                     new_role = st.selectbox(
                         "Permission Level",
-                        ["Shift Officer", "Full Admin"],
-                        help="Shift Officers can lock seats, draw watches, enter/cancel leave, OT, trades, events, and apparatus status. Full Admins can also manage Admin PINs and restore DB backups."
+                        ["Shift Officer", "Roster Editor", "Full Admin"],
+                        help="Roster Editor: Can only lock/unlock seats, change positions (including ARO watches & manual overrides), and add/edit Daily Shift Notes on the Daily Roster. Shift Officer: Full operational access across rosters, leave, OT, trades, events, personnel, and apparatus. Full Admin: Everything plus Admin PIN management and DB backup restores."
                     )
 
                     if st.form_submit_button("Create Admin Access", type="primary"):
@@ -8570,7 +8580,7 @@ elif selected_page == "🛡️ Audit & Admin PINs" and is_admin:
                     curr_adm_pin_stored = str(adm_row['pin_code'])
                     curr_adm_role = str(adm_row.get('role', 'Shift Officer') or 'Shift Officer')
                     curr_adm_active = bool(adm_row.get('active', True))
-                    role_opts = ["Shift Officer", "Full Admin"]
+                    role_opts = ["Shift Officer", "Roster Editor", "Full Admin"]
 
                     with st.form("edit_admin_user_form", clear_on_submit=False):
                         upd_pin = st.text_input(
