@@ -1,4 +1,4 @@
-# Rickenbacker Fire Department Management (v21 - Bulk Leave Import & Schedule Updates)
+# Rickenbacker Fire Department Management (v23 - Multi-Day Events & RSD Event Types)
 import streamlit as st
 import psycopg2
 from psycopg2 import pool as pg_pool
@@ -249,6 +249,14 @@ def get_icon(entry_type):
 
 
 
+RSD_EVENT_TYPES = {
+    "121st RSD",
+    "178th RSD",
+    "179th RSD",
+    "180th RSD",
+    "445th RSD",
+}
+
 EVENT_TYPE_OPTIONS = [
     "Training",
     "OI Review",
@@ -256,12 +264,24 @@ EVENT_TYPE_OPTIONS = [
     "Meeting",
     "Inspection",
     "Important Event",
+    "121st RSD",
+    "178th RSD",
+    "179th RSD",
+    "180th RSD",
+    "445th RSD",
     "Other"
 ]
 
 
+def is_rsd_event_type(event_type):
+    et = str(event_type or "").strip()
+    return et in RSD_EVENT_TYPES or et.upper().endswith(" RSD")
+
+
 def get_event_icon(event_type):
     et = str(event_type or "").strip()
+    if is_rsd_event_type(et):
+        return "🪖"
     return {
         "Training": "📚",
         "OI Review": "📘",
@@ -271,6 +291,20 @@ def get_event_icon(event_type):
         "Important Event": "⭐",
         "Other": "📅"
     }.get(et, "📅")
+
+
+def expand_event_date_range(date_range_val):
+    """Expands a Streamlit date_input single date or (start, end) tuple into an ordered list of YYYY-MM-DD strings."""
+    if isinstance(date_range_val, (tuple, list)):
+        if not date_range_val:
+            return []
+        s_dt = date_range_val[0]
+        e_dt = date_range_val[1] if len(date_range_val) > 1 and date_range_val[1] is not None else s_dt
+    else:
+        s_dt = e_dt = date_range_val
+    if e_dt < s_dt:
+        s_dt, e_dt = e_dt, s_dt
+    return [(s_dt + datetime.timedelta(days=offset)).strftime("%Y-%m-%d") for offset in range((e_dt - s_dt).days + 1)]
 
 
 def format_event_time_span(start_t, end_t):
@@ -4835,7 +4869,12 @@ if not day_events.empty:
         t_span = format_event_time_span(ev.get('start_time'), ev.get('end_time'))
         time_part = f" | {t_span}" if t_span else ""
         inst = f" (Instructor: {ev['instructor']})" if pd.notna(ev.get('instructor')) and str(ev.get('instructor')).strip() not in ["", "-- None --", "-"] else ""
-        events_items.append(f"<li>{ev_icon} <b>{ev['event_type']}:</b> {ev['description']}{time_part}{inst}</li>")
+        ev_type_s = str(ev.get('event_type') or '').strip()
+        ev_desc_s = str(ev.get('description') or '').strip()
+        if not ev_desc_s or ev_desc_s.lower() == ev_type_s.lower():
+            events_items.append(f"<li>{ev_icon} <b>{ev_type_s}</b>{time_part}{inst}</li>")
+        else:
+            events_items.append(f"<li>{ev_icon} <b>{ev_type_s}:</b> {ev_desc_s}{time_part}{inst}</li>")
 
 for rem in due_reminders_events:
     r_assign = str(rem.get('assigned_to', '') or 'All On-Duty Crew').strip()
@@ -6486,10 +6525,77 @@ elif selected_page == "📆 Training & Events":
         with cal_col3:
             st.markdown(
                 "<div style='padding-top: 32px; font-size: 0.9em; color: #555;'>"
-                "📚 Training &nbsp;&nbsp;|&nbsp;&nbsp; 📘 OI Review &nbsp;&nbsp;|&nbsp;&nbsp; 🏢 Building Familiarization &nbsp;&nbsp;|&nbsp;&nbsp; 🗣️ Meeting &nbsp;&nbsp;|&nbsp;&nbsp; 🔍 Inspection"
+                "📚 Training &nbsp;|&nbsp; 📘 OI Review &nbsp;|&nbsp; 🏢 Building &nbsp;|&nbsp; 🪖 RSD &nbsp;|&nbsp; 🗣️ Meeting &nbsp;|&nbsp; 🔍 Inspection"
                 "</div>",
                 unsafe_allow_html=True
             )
+
+        if is_admin:
+            with st.expander("➕ Quick Add Event or Multi-Day RSD Weekend", expanded=False):
+                with st.form("cal_quick_event_form", clear_on_submit=True):
+                    qev_r1_c1, qev_r1_c2, qev_r1_c3 = st.columns([1.3, 1.2, 1.5])
+                    q_e_dates = qev_r1_c1.date_input(
+                        "Event Date(s)",
+                        value=(target_date, target_date),
+                        help="Pick one date (click twice) or a start and end date for multi-day events like 2–4 day RSD weekends.",
+                        key="cal_qev_dt"
+                    )
+                    q_e_type = qev_r1_c2.selectbox("Event Type", EVENT_TYPE_OPTIONS, key="cal_qev_type")
+                    q_e_desc = qev_r1_c3.text_input(
+                        "Description (Optional for RSD)",
+                        placeholder="Leave blank for RSD, or enter details...",
+                        key="cal_qev_desc"
+                    )
+                    qev_r2_c1, qev_r2_c2, qev_r2_c3, qev_r2_c4 = st.columns([1.3, 1.3, 0.7, 0.7])
+                    q_inst_cands = sorted(list(set(on_duty_dropdown_list).union(admin_names)))
+                    q_e_inst = qev_r2_c1.selectbox("Instructor (Optional)", ["-- None --"] + q_inst_cands, key="cal_qev_inst")
+                    q_e_inst_custom = qev_r2_c2.text_input("Custom Instructor (Optional)", placeholder="Leave blank if N/A", key="cal_qev_inst_c")
+                    q_e_start = qev_r2_c3.text_input("Start", "", placeholder="Optional", key="cal_qev_s")
+                    q_e_end = qev_r2_c4.text_input("End", "", placeholder="Optional", key="cal_qev_e")
+
+                    if st.form_submit_button("💾 Save Event(s)", type="primary", use_container_width=True):
+                        q_dates_list = expand_event_date_range(q_e_dates)
+                        q_final_desc = q_e_desc.strip() if q_e_desc.strip() else (q_e_type if is_rsd_event_type(q_e_type) else "")
+                        if not q_dates_list:
+                            st.error("Please select at least one valid date.")
+                        elif not q_final_desc:
+                            st.error("Please enter a description.")
+                        else:
+                            q_final_inst = q_e_inst_custom.strip() if q_e_inst_custom.strip() else q_e_inst
+                            conn = get_db_connection()
+                            try:
+                                c = conn.cursor()
+                                c.execute("SELECT Target_Date, Event_Type, Description FROM Station_Events WHERE Target_Date = ANY(%s)", (q_dates_list,))
+                                ex_ev_keys = {(str(r[0]).strip(), str(r[1]).strip(), str(r[2]).strip()) for r in c.fetchall()}
+                                ins_ev_rows = []
+                                sk_ev_cnt = 0
+                                for d_ev in q_dates_list:
+                                    k_ev = (d_ev, q_e_type, q_final_desc)
+                                    if k_ev in ex_ev_keys:
+                                        sk_ev_cnt += 1
+                                        continue
+                                    ins_ev_rows.append((d_ev, q_e_type, q_final_desc, q_e_start.strip(), q_e_end.strip(), q_final_inst))
+                                    ex_ev_keys.add(k_ev)
+                                if ins_ev_rows:
+                                    c.executemany(
+                                        "INSERT INTO Station_Events (Target_Date, Event_Type, Description, Start_Time, End_Time, Instructor) VALUES (%s, %s, %s, %s, %s, %s)",
+                                        ins_ev_rows
+                                    )
+                                span_lbl = f"{q_dates_list[0]} to {q_dates_list[-1]}" if len(q_dates_list) > 1 else q_dates_list[0]
+                                log_audit_event(
+                                    c,
+                                    "Event Added",
+                                    span_lbl,
+                                    f"Added {q_e_type}: {q_final_desc} across {len(ins_ev_rows)} day(s) ({format_event_time_span(q_e_start, q_e_end) or 'Flexible'}, Instructor: {q_final_inst})"
+                                )
+                                conn.commit()
+                            finally:
+                                conn.close()
+                            dup_note = f" ({sk_ev_cnt} duplicate day(s) skipped)" if sk_ev_cnt else ""
+                            st.success(f"Added **{q_final_desc}** to {len(ins_ev_rows)} day(s)!{dup_note}")
+                            time.sleep(0.4)
+                            st.rerun()
+
         st.divider()
         cal_matrix = calendar.monthcalendar(selected_year, selected_month)
         days_of_week = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
@@ -6551,7 +6657,8 @@ elif selected_page == "📆 Training & Events":
                                                 ed_ev_s = et_c1.text_input("Start", value="" if pd.isna(ev.get('start_time')) else str(ev.get('start_time')), placeholder="Optional", key=f"ed_evs_{ev['id']}")
                                                 ed_ev_e = et_c2.text_input("End", value="" if pd.isna(ev.get('end_time')) else str(ev.get('end_time')), placeholder="Optional", key=f"ed_eve_{ev['id']}")
                                                 if st.form_submit_button("💾 Save Changes", type="primary", use_container_width=True):
-                                                    if not ed_ev_desc.strip():
+                                                    final_ed_desc = ed_ev_desc.strip() if ed_ev_desc.strip() else (ed_ev_type if is_rsd_event_type(ed_ev_type) else "")
+                                                    if not final_ed_desc:
                                                         st.error("Description cannot be blank.")
                                                     else:
                                                         new_dt_s = ed_ev_dt.strftime("%Y-%m-%d")
@@ -6561,9 +6668,9 @@ elif selected_page == "📆 Training & Events":
                                                             c = conn.cursor()
                                                             c.execute(
                                                                 "UPDATE Station_Events SET Target_Date=%s, Event_Type=%s, Description=%s, Start_Time=%s, End_Time=%s, Instructor=%s WHERE id=%s",
-                                                                (new_dt_s, ed_ev_type, ed_ev_desc.strip(), ed_ev_s.strip(), ed_ev_e.strip(), new_inst_s, int(ev['id']))
+                                                                (new_dt_s, ed_ev_type, final_ed_desc, ed_ev_s.strip(), ed_ev_e.strip(), new_inst_s, int(ev['id']))
                                                             )
-                                                            log_audit_event(c, "Event Edited", new_dt_s, f"Edited {ed_ev_type}: {ed_ev_desc.strip()} (Instructor: {new_inst_s})")
+                                                            log_audit_event(c, "Event Edited", new_dt_s, f"Edited {ed_ev_type}: {final_ed_desc} (Instructor: {new_inst_s})")
                                                             conn.commit()
                                                         finally:
                                                             conn.close()
@@ -6588,35 +6695,65 @@ elif selected_page == "📆 Training & Events":
             with ev_col1:
                 with st.form("event_form", clear_on_submit=True):
                     st.markdown("#### 📝 Add New Event")
-                    e_date = st.date_input("Event Date", value=target_date)
+                    e_date_range = st.date_input(
+                        "Event Date(s)",
+                        value=(target_date, target_date),
+                        help="Select a single date (click twice) or pick a start and end date for multi-day events (e.g., 2–4 day RSD weekends)."
+                    )
                     e_type = st.selectbox("Event Type", EVENT_TYPE_OPTIONS)
 
                     instructor_cands = sorted(list(set(on_duty_dropdown_list).union(admin_names)))
                     e_instructor = st.selectbox("Instructor (if applicable)", ["-- None --"] + instructor_cands)
                     e_instructor_custom = st.text_input("OR Custom Instructor Name / Title (Optional)", placeholder="e.g., AC McNamara (Chief of Training)")
 
-                    e_desc = st.text_input("Description (Required)", placeholder="e.g., Live Fire Training, OI 32-01, Bldg. 820...")
+                    e_desc = st.text_input(
+                        "Description (Optional for RSD — defaults to Event Type)",
+                        placeholder="e.g., Live Fire Training, OI 32-01, Bldg. 820, or leave blank for RSD..."
+                    )
                     t_col1, t_col2 = st.columns(2)
                     e_start = t_col1.text_input("Start Time (Optional, e.g., 0900)", "")
                     e_end = t_col2.text_input("End Time (Optional, e.g., 1100)", "")
 
-                    if st.form_submit_button("Save Event", type="primary"):
-                        if not e_desc.strip():
+                    if st.form_submit_button("Save Event(s)", type="primary"):
+                        ev_dates_list = expand_event_date_range(e_date_range)
+                        final_desc = e_desc.strip() if e_desc.strip() else (e_type if is_rsd_event_type(e_type) else "")
+                        if not ev_dates_list:
+                            st.error("Please select at least one valid date.")
+                        elif not final_desc:
                             st.error("Please enter a description.")
                         else:
                             final_inst = e_instructor_custom.strip() if e_instructor_custom.strip() else e_instructor
                             conn = get_db_connection()
                             try:
                                 c = conn.cursor()
-                                c.execute(
-                                    "INSERT INTO Station_Events (Target_Date, Event_Type, Description, Start_Time, End_Time, Instructor) VALUES (%s, %s, %s, %s, %s, %s)",
-                                    (e_date.strftime("%Y-%m-%d"), e_type, e_desc.strip(), e_start.strip(), e_end.strip(), final_inst)
+                                c.execute("SELECT Target_Date, Event_Type, Description FROM Station_Events WHERE Target_Date = ANY(%s)", (ev_dates_list,))
+                                ex_ev_keys = {(str(r[0]).strip(), str(r[1]).strip(), str(r[2]).strip()) for r in c.fetchall()}
+                                ins_ev_rows = []
+                                sk_ev_cnt = 0
+                                for d_ev in ev_dates_list:
+                                    k_ev = (d_ev, e_type, final_desc)
+                                    if k_ev in ex_ev_keys:
+                                        sk_ev_cnt += 1
+                                        continue
+                                    ins_ev_rows.append((d_ev, e_type, final_desc, e_start.strip(), e_end.strip(), final_inst))
+                                    ex_ev_keys.add(k_ev)
+                                if ins_ev_rows:
+                                    c.executemany(
+                                        "INSERT INTO Station_Events (Target_Date, Event_Type, Description, Start_Time, End_Time, Instructor) VALUES (%s, %s, %s, %s, %s, %s)",
+                                        ins_ev_rows
+                                    )
+                                span_lbl = f"{ev_dates_list[0]} to {ev_dates_list[-1]}" if len(ev_dates_list) > 1 else ev_dates_list[0]
+                                log_audit_event(
+                                    c,
+                                    "Event Added",
+                                    span_lbl,
+                                    f"Added {e_type}: {final_desc} across {len(ins_ev_rows)} day(s) ({format_event_time_span(e_start, e_end) or 'Flexible'}, Instructor: {final_inst})"
                                 )
-                                log_audit_event(c, "Event Added", e_date.strftime("%Y-%m-%d"), f"Added {e_type}: {e_desc.strip()} ({format_event_time_span(e_start, e_end) or 'Flexible'}, Instructor: {final_inst})")
                                 conn.commit()
                             finally:
                                 conn.close()
-                            st.success("Event added!")
+                            dup_note = f" ({sk_ev_cnt} duplicate day(s) skipped)" if sk_ev_cnt else ""
+                            st.success(f"Logged **{final_desc}** across {len(ins_ev_rows)} day(s)!{dup_note}")
                             time.sleep(0.4)
                             st.rerun()
             with ev_col2:
@@ -6631,7 +6768,12 @@ elif selected_page == "📆 Training & Events":
                             ev_icon = get_event_icon(ev['event_type'])
                             t_span_disp = format_event_time_span(ev.get('start_time'), ev.get('end_time'))
                             t_suffix = f" ({t_span_disp})" if t_span_disp else ""
-                            cols[0].markdown(f"{ev_icon} **{ev['event_type']}**: {ev['description']}{t_suffix}")
+                            ev_t_s = str(ev.get('event_type') or '').strip()
+                            ev_d_s = str(ev.get('description') or '').strip()
+                            if not ev_d_s or ev_d_s.lower() == ev_t_s.lower():
+                                cols[0].markdown(f"{ev_icon} **{ev_t_s}**{t_suffix}")
+                            else:
+                                cols[0].markdown(f"{ev_icon} **{ev_t_s}**: {ev_d_s}{t_suffix}")
 
                             instructor_val = ev.get('instructor')
                             if pd.notna(instructor_val) and str(instructor_val).strip() not in ["", "-- None --", "-"]:
