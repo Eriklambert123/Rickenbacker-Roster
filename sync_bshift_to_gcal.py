@@ -7,11 +7,11 @@ Reads strictly from environment variables:
   - GCAL_CALENDAR_ID: Target Google Calendar ID (e.g., <id>@group.calendar.google.com)
   - SYNC_DAYS_AHEAD: Optional integer lookahead window in days (default: 60)
 
-Strictly read-only database access against 4 tables only:
-  - Station_Events
-  - Daily_Notes
-  - Recurring_Reminders
-  - Extra_Station_Details
+Strictly read-only database access against 4 tables only (unquoted lowercase Postgres names):
+  - station_events
+  - daily_notes
+  - recurring_reminders
+  - extra_station_details
 """
 
 from __future__ import annotations
@@ -76,6 +76,17 @@ def is_recurring_reminder_due(
         return True
 
     return False
+
+
+def is_active_flag(value: Any) -> bool:
+    """Interpret active column values stored as bool, int, or text."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if value is None:
+        return False
+    return str(value).strip().lower() in {"true", "1", "yes", "y", "t"}
 
 
 def parse_hhmm(value: Any) -> tuple[int, int] | None:
@@ -172,6 +183,8 @@ def fetch_desired_events(
         cur_date += datetime.timedelta(days=1)
     b_shift_set = set(b_shift_dates)
 
+    start_iso = start_date.isoformat()
+    end_iso = end_date.isoformat()
     desired: dict[str, dict[str, Any]] = {}
 
     # All-day B-shift rotation marker on every B-shift date in the sync window.
@@ -190,25 +203,25 @@ def fetch_desired_events(
     try:
         conn.set_session(readonly=True)
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
-            # 1. Station_Events
+            # 1. station_events
             cur.execute(
                 """
-                SELECT "id", "Target_Date", "Event_Type", "Description",
-                       "Start_Time", "End_Time", "Instructor"
-                FROM "Station_Events"
-                WHERE "Target_Date" >= %s AND "Target_Date" <= %s
-                ORDER BY "Target_Date", "Start_Time" NULLS LAST, "id"
+                SELECT id, target_date, event_type, description,
+                       start_time, end_time, instructor
+                FROM station_events
+                WHERE target_date >= %s AND target_date <= %s
+                ORDER BY target_date, start_time NULLS LAST, id
                 """,
-                (start_date, end_date),
+                (start_iso, end_iso),
             )
             for row in cur.fetchall():
-                d = coerce_date(row.get("Target_Date"))
+                d = coerce_date(row.get("target_date"))
                 if d is None or d not in b_shift_set:
                     continue
                 row_id = row.get("id")
-                event_type = str(row.get("Event_Type") or "Station Event").strip()
-                desc_text = str(row.get("Description") or "").strip()
-                instructor = str(row.get("Instructor") or "").strip()
+                event_type = str(row.get("event_type") or "Station Event").strip()
+                desc_text = str(row.get("description") or "").strip()
+                instructor = str(row.get("instructor") or "").strip()
 
                 summary = f"{event_type}: {desc_text}" if desc_text else event_type
                 lines = []
@@ -216,11 +229,11 @@ def fetch_desired_events(
                     lines.append(desc_text)
                 if instructor:
                     lines.append(f"Instructor: {instructor}")
-                lines.append("Source: Station_Events")
+                lines.append("Source: station_events")
 
-                start_hhmm = parse_hhmm(row.get("Start_Time"))
+                start_hhmm = parse_hhmm(row.get("start_time"))
                 if start_hhmm is not None:
-                    end_hhmm = parse_hhmm(row.get("End_Time"))
+                    end_hhmm = parse_hhmm(row.get("end_time"))
                     start, end = build_timed_bounds(d, start_hhmm, end_hhmm)
                 else:
                     start, end = build_all_day_bounds(d)
@@ -234,31 +247,31 @@ def fetch_desired_events(
                     end=end,
                 )
 
-            # 2. Daily_Notes
+            # 2. daily_notes
             cur.execute(
                 """
-                SELECT "Target_Date", "Notes_Text", "Updated_By", "Updated_At"
-                FROM "Daily_Notes"
-                WHERE "Target_Date" >= %s AND "Target_Date" <= %s
-                ORDER BY "Target_Date"
+                SELECT target_date, notes_text, updated_by, updated_at
+                FROM daily_notes
+                WHERE target_date >= %s AND target_date <= %s
+                ORDER BY target_date
                 """,
-                (start_date, end_date),
+                (start_iso, end_iso),
             )
             for row in cur.fetchall():
-                d = coerce_date(row.get("Target_Date"))
+                d = coerce_date(row.get("target_date"))
                 if d is None or d not in b_shift_set:
                     continue
-                notes_text = str(row.get("Notes_Text") or "").strip()
+                notes_text = str(row.get("notes_text") or "").strip()
                 if not notes_text:
                     continue
-                updated_by = str(row.get("Updated_By") or "").strip()
-                updated_at = str(row.get("Updated_At") or "").strip()
+                updated_by = str(row.get("updated_by") or "").strip()
+                updated_at = str(row.get("updated_at") or "").strip()
 
                 lines = [notes_text]
                 if updated_by or updated_at:
                     meta = " ".join(part for part in (updated_by, updated_at) if part)
                     lines.append(f"Updated: {meta}")
-                lines.append("Source: Daily_Notes")
+                lines.append("Source: daily_notes")
 
                 start, end = build_all_day_bounds(d)
                 key = f"daily_note:{d.isoformat()}"
@@ -270,25 +283,26 @@ def fetch_desired_events(
                     end=end,
                 )
 
-            # 3. Recurring_Reminders
+            # 3. recurring_reminders
             cur.execute(
                 """
-                SELECT "id", "Title", "Rule_Type", "Day_Val", "Weekday_Val",
-                       "Display_Section", "Assigned_To", "Active"
-                FROM "Recurring_Reminders"
-                WHERE "Active" IS TRUE
-                ORDER BY "id"
+                SELECT id, title, rule_type, day_val, weekday_val,
+                       display_section, assigned_to, active
+                FROM recurring_reminders
+                ORDER BY id
                 """
             )
             reminders = cur.fetchall()
             for row in reminders:
+                if not is_active_flag(row.get("active")):
+                    continue
                 row_id = row.get("id")
-                title = str(row.get("Title") or "Recurring Reminder").strip()
-                rule_type = row.get("Rule_Type")
-                day_val = row.get("Day_Val")
-                weekday_val = row.get("Weekday_Val")
-                section = str(row.get("Display_Section") or "").strip()
-                assigned_to = str(row.get("Assigned_To") or "").strip()
+                title = str(row.get("title") or "Recurring Reminder").strip()
+                rule_type = row.get("rule_type")
+                day_val = row.get("day_val")
+                weekday_val = row.get("weekday_val")
+                section = str(row.get("display_section") or "").strip()
+                assigned_to = str(row.get("assigned_to") or "").strip()
 
                 lines = []
                 if section:
@@ -297,7 +311,7 @@ def fetch_desired_events(
                     lines.append(f"Assigned To: {assigned_to}")
                 if rule_type:
                     lines.append(f"Rule: {str(rule_type).strip()}")
-                lines.append("Source: Recurring_Reminders")
+                lines.append("Source: recurring_reminders")
                 description = "\n".join(lines)
 
                 for d in b_shift_dates:
@@ -313,31 +327,31 @@ def fetch_desired_events(
                         end=end,
                     )
 
-            # 4. Extra_Station_Details
+            # 4. extra_station_details
             cur.execute(
                 """
-                SELECT "id", "Target_Date", "Task", "Assigned_To", "Created_By"
-                FROM "Extra_Station_Details"
-                WHERE "Target_Date" >= %s AND "Target_Date" <= %s
-                ORDER BY "Target_Date", "id"
+                SELECT id, target_date, task, assigned_to, created_by
+                FROM extra_station_details
+                WHERE target_date >= %s AND target_date <= %s
+                ORDER BY target_date, id
                 """,
-                (start_date, end_date),
+                (start_iso, end_iso),
             )
             for row in cur.fetchall():
-                d = coerce_date(row.get("Target_Date"))
+                d = coerce_date(row.get("target_date"))
                 if d is None or d not in b_shift_set:
                     continue
                 row_id = row.get("id")
-                task = str(row.get("Task") or "Station Detail").strip()
-                assigned_to = str(row.get("Assigned_To") or "").strip()
-                created_by = str(row.get("Created_By") or "").strip()
+                task = str(row.get("task") or "Station Detail").strip()
+                assigned_to = str(row.get("assigned_to") or "").strip()
+                created_by = str(row.get("created_by") or "").strip()
 
                 lines = [task]
                 if assigned_to:
                     lines.append(f"Assigned To: {assigned_to}")
                 if created_by:
                     lines.append(f"Created By: {created_by}")
-                lines.append("Source: Extra_Station_Details")
+                lines.append("Source: extra_station_details")
 
                 start, end = build_all_day_bounds(d)
                 key = f"extra_detail:{row_id}:{d.isoformat()}"
